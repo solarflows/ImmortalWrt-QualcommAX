@@ -1,0 +1,338 @@
+From: Husky <hyiy666@gmail.com>
+Subject: [PATCH] qca-nss-clients: fix qdisc htable race, stats workqueue and bridge RCU
+
+Fix five concurrency and resource-leak defects in qca-nss-clients:
+- nss_qdisc_htable: defer htsize update into spin_lock_bh during resize and free old table after unlock
+- nss_qdisc_stats: check empty list before sleeping, guard stats_list and req_in_flight against timeout/late-callback races, use timer_delete_sync, usleep_range_idle, and alloc_ordered_workqueue
+- nss_qdisc: route __nss_qdisc_init() timeout failures through init_fail cleanup
+- nss_ifb: replace spin_trylock_bh busy-wait loop with spin_lock_bh
+- nss_bridge_mgr: protect bridge instance list with RCU for atomic FDB notifier callback
+
+Signed-off-by: Husky <hyiy666@gmail.com>
+---
+diff --git a/bridge/nss_bridge_mgr.c b/bridge/nss_bridge_mgr.c
+index a461fa5..3e9177b 100644
+--- a/bridge/nss_bridge_mgr.c
++++ b/bridge/nss_bridge_mgr.c
+@@ -81,11 +81,11 @@ static void nss_bridge_mgr_delete_instance(struct nss_bridge_pvt *br)
+ {
+ 	spin_lock_bh(&br_mgr_ctx.lock);
+ 	if (!list_empty(&br->list))
+-		list_del(&br->list);
++		list_del_rcu(&br->list);
+ 
+ 	spin_unlock_bh(&br_mgr_ctx.lock);
+ 
+-	kfree(br);
++	kfree_rcu(br, rcu);
+ }
+ 
+ /*
+@@ -324,7 +324,7 @@ int nss_bridge_mgr_register_br(struct net_device *dev)
+ 	b_pvt->mtu = dev->mtu;
+ 	ether_addr_copy(b_pvt->dev_addr, dev->dev_addr);
+ 	spin_lock_bh(&br_mgr_ctx.lock);
+-	list_add(&b_pvt->list, &br_mgr_ctx.list);
++	list_add_rcu(&b_pvt->list, &br_mgr_ctx.list);
+ 	spin_unlock_bh(&br_mgr_ctx.lock);
+ 
+ 	/*
+@@ -546,6 +546,8 @@ static int nss_bridge_mgr_fdb_update_callback(struct notifier_block *notifier,
+ 	struct br_fdb_event *event = (struct br_fdb_event *)ctx;
+ 	struct nss_bridge_pvt *b_pvt = NULL;
+ 	struct net_device *br_dev = NULL;
++	uint32_t vsi = 0;
++	bool found = false;
+ 
+ 	if (!event->br)
+ 		return NOTIFY_DONE;
+@@ -575,16 +577,24 @@ static int nss_bridge_mgr_fdb_update_callback(struct notifier_block *notifier,
+ 		return NOTIFY_DONE;
+ 	}
+ 
+-	b_pvt = nss_bridge_mgr_find_instance(br_dev);
++	rcu_read_lock();
++	list_for_each_entry_rcu(b_pvt, &br_mgr_ctx.list, list) {
++		if (b_pvt->dev == br_dev) {
++			vsi = READ_ONCE(b_pvt->vsi);
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
+ 	dev_put(br_dev);
+-	if (!b_pvt) {
++	if (!found) {
+ 		nss_bridge_mgr_warn("%px: bridge instance not found\n", event->br);
+ 		return NOTIFY_DONE;
+ 	}
+ 
+-	if (qca_ppe_fdb_del(event->addr, b_pvt->vsi)) {
+-		nss_bridge_mgr_warn("%px: FDB delete failed for MAC %pM vsi %d\n",
+-				    b_pvt, event->addr, b_pvt->vsi);
++	if (qca_ppe_fdb_del(event->addr, vsi)) {
++		nss_bridge_mgr_warn("%px: FDB delete failed for MAC %pM vsi %u\n",
++				    event->br, event->addr, vsi);
+ 		return NOTIFY_DONE;
+ 	}
+ 	return NOTIFY_OK;
+diff --git a/bridge/nss_bridge_mgr_priv.h b/bridge/nss_bridge_mgr_priv.h
+index 2ca505e..f49eb2b 100644
+--- a/bridge/nss_bridge_mgr_priv.h
++++ b/bridge/nss_bridge_mgr_priv.h
+@@ -105,6 +105,7 @@ struct nss_bridge_mgr_context {
+  */
+ struct nss_bridge_pvt {
+ 	struct list_head list;			/* List of bridge instance */
++	struct rcu_head rcu;			/* RCU head for deferred free */
+ 	struct net_device *dev;			/* Bridge netdevice */
+ 	uint32_t ifnum;				/* Dynamic interface for bridge */
+ #if defined(NSS_BRIDGE_MGR_PPE_SUPPORT)
+diff --git a/nss_qdisc/igs/nss_ifb.c b/nss_qdisc/igs/nss_ifb.c
+index db3bbad..1c19e4e 100644
+--- a/nss_qdisc/igs/nss_ifb.c
++++ b/nss_qdisc/igs/nss_ifb.c
+@@ -203,7 +203,6 @@ static void nss_ifb_config_msg_init(struct nss_if_msg *ncm, uint16_t if_num,
+ static void nss_ifb_clear_config_cb(void *app_data, struct nss_if_msg *nim)
+ {
+ 	struct nss_ifb_info *ifb_info = (struct nss_ifb_info *)app_data;
+-	bool ret;
+ 
+ 	/*
+ 	 * A CLEAR sent to unwind a half-applied mapping has no ifb_info to
+@@ -222,9 +221,7 @@ static void nss_ifb_clear_config_cb(void *app_data, struct nss_if_msg *nim)
+ 		return;
+ 	}
+ 
+-	do {
+-		ret = spin_trylock_bh(&nss_ifb_list_lock);
+-	} while (!ret);
++	spin_lock_bh(&nss_ifb_list_lock);
+ 	ifb_info->is_mapped = false;
+ 	spin_unlock_bh(&nss_ifb_list_lock);
+ }
+diff --git a/nss_qdisc/nss_qdisc.c b/nss_qdisc/nss_qdisc.c
+index 1f37ca6..d401477 100644
+--- a/nss_qdisc/nss_qdisc.c
++++ b/nss_qdisc/nss_qdisc.c
+@@ -2162,7 +2162,8 @@ int __nss_qdisc_init(struct Qdisc *sch, struct nss_qdisc *nq, nss_shaper_node_ty
+ 		if (!wait_event_timeout(nq->wait_queue, atomic_read(&nq->state) != NSS_QDISC_STATE_IDLE,
+ 					NSS_QDISC_COMMAND_TIMEOUT)) {
+ 			nss_qdisc_error("init for qdisc %x timedout!\n", nq->qos_tag);
+-			return -1;
++			atomic_set(&nq->state, NSS_QDISC_STATE_INIT_FAILED);
++			goto init_fail;
+ 		}
+ 
+ 		state = atomic_read(&nq->state);
+@@ -2377,14 +2378,9 @@ int __nss_qdisc_init(struct Qdisc *sch, struct nss_qdisc *nq, nss_shaper_node_ty
+ 	 */
+ 	if (!wait_event_timeout(nq->wait_queue, atomic_read(&nq->state) != NSS_QDISC_STATE_IDLE,
+ 				NSS_QDISC_COMMAND_TIMEOUT)) {
+-		/*
+-		 * Decrement the IGS module reference.
+-		 */
+-		if (igs_put) {
+-			nss_igs_module_put();
+-		}
+ 		nss_qdisc_error("init for qdisc %x timedout!\n", nq->qos_tag);
+-		return -1;
++		atomic_set(&nq->state, NSS_QDISC_STATE_INIT_FAILED);
++		goto init_fail;
+ 	}
+ 
+ 	state = atomic_read(&nq->state);
+diff --git a/nss_qdisc/nss_qdisc.h b/nss_qdisc/nss_qdisc.h
+index 736a3d6..d3b7d8c 100644
+--- a/nss_qdisc/nss_qdisc.h
++++ b/nss_qdisc/nss_qdisc.h
+@@ -150,6 +150,7 @@ struct nss_qdisc_stats_wq {
+ 	atomic_t pending_stat_work;		/* Pending work queue status */
+ 	atomic_t pending_stat_resp;		/* Pending statistics response from FW */
+ 	bool stats_polling_stopped;		/* True when polling is stopped due to qdisc delete */
++	bool req_in_flight;			/* True when a FW stats request is in flight */
+ 	wait_queue_head_t stats_work_waitqueue;	/* Wait queue to wait on work queue processing */
+ 	wait_queue_head_t stats_resp_waitqueue;	/* Wait queue used to wait on response from the NSS */
+ 	struct nss_qdisc_htable nqt;		/* Struct to manage hash table of Qdiscs for stats */
+diff --git a/nss_qdisc/nss_qdisc_htable.c b/nss_qdisc/nss_qdisc_htable.c
+index d155eab..5cedefc 100644
+--- a/nss_qdisc/nss_qdisc_htable.c
++++ b/nss_qdisc/nss_qdisc_htable.c
+@@ -113,7 +113,6 @@ static struct hlist_head *nss_qdisc_htable_alloc(struct nss_qdisc_htable *nqt, u
+ 		return NULL;
+ 	}
+ 
+-	nqt->htsize = size;
+ 	nss_qdisc_info("%p: Qdisc list hash table memory allocation of size %u sucessful, for %u members\n", nqt, msize, size);
+ 
+ 	return hlh;
+@@ -192,16 +191,17 @@ void nss_qdisc_htable_resize(struct Qdisc *sch, struct nss_qdisc_htable *nqt)
+ 		}
+ 	}
+ 
+-	/*
+-	 * Free the old table
+-	 */
+-	nss_qdisc_htable_free(nqt, hlh, prev_htsize);
+-
+ 	/*
+ 	 * Attach the new table
+ 	 */
+ 	nqt->htable = nhlh;
++	nqt->htsize = new_htsize;
+ 	spin_unlock_bh(&nqt->lock);
++
++	/*
++	 * Free the old table
++	 */
++	nss_qdisc_htable_free(nqt, hlh, prev_htsize);
+ }
+ 
+ /*
+@@ -220,6 +220,7 @@ bool nss_qdisc_htable_init(struct nss_qdisc_htable *nqt)
+ 		return false;
+ 	}
+ 
++	nqt->htsize = NSS_QDISC_LIST_TABLE_INIT_SIZE;
+ 	nqt->count = 0;
+ 	spin_lock_init(&nqt->lock);
+ 	nss_qdisc_htable_hlist_init(nqt->htable, NSS_QDISC_LIST_TABLE_INIT_SIZE);
+diff --git a/nss_qdisc/nss_qdisc_stats.c b/nss_qdisc/nss_qdisc_stats.c
+index 118ccff..a37e7cf 100644
+--- a/nss_qdisc/nss_qdisc_stats.c
++++ b/nss_qdisc/nss_qdisc_stats.c
+@@ -235,6 +235,11 @@ static inline void nss_qdisc_stats_queue_delayed_work(struct nss_qdisc *nq)
+ 		return;
+ 	}
+ 
++	if (!list_empty(&nqsw->stats_list)) {
++		spin_unlock_bh(&nss_qdisc_stats_list_lock);
++		return;
++	}
++
+ 	if (list_empty(&nss_qdisc_stats_list)) {
+ 		/*
+ 		 * The list is empty, so we need to restart the delayed work queue
+@@ -398,7 +403,14 @@ static void nss_qdisc_stats_sync_many_callback(void *app_data,
+ 	/*
+ 	 * FW stats response received
+ 	 */
++	spin_lock_bh(&nss_qdisc_stats_list_lock);
++	if (!nqsw->req_in_flight) {
++		spin_unlock_bh(&nss_qdisc_stats_list_lock);
++		return;
++	}
++	nqsw->req_in_flight = false;
+ 	atomic_set(&nqsw->pending_stat_resp, 0);
++	spin_unlock_bh(&nss_qdisc_stats_list_lock);
+ 	wake_up(&nqsw->stats_resp_waitqueue);
+ 
+ 	if (nim->cm.response == NSS_CMN_RESPONSE_ACK) {
+@@ -485,14 +497,21 @@ static void nss_qdisc_stats_sync_msg_tx(struct nss_qdisc_stats_wq *nqsw)
+ 	int retry = 3;
+ 
+ 	while (retry) {
++		spin_lock_bh(&nss_qdisc_stats_list_lock);
++		nqsw->req_in_flight = true;
+ 		atomic_set(&nqsw->pending_stat_resp, 1);
++		spin_unlock_bh(&nss_qdisc_stats_list_lock);
++
+ 		nss_tx_status = nss_if_tx_msg_with_size(nq->nss_shaping_ctx, nim, PAGE_SIZE);
+ 		if (nss_tx_status != NSS_TX_SUCCESS) {
++			spin_lock_bh(&nss_qdisc_stats_list_lock);
++			nqsw->req_in_flight = false;
+ 			atomic_set(&nqsw->pending_stat_resp, 0);
++			spin_unlock_bh(&nss_qdisc_stats_list_lock);
+ 			nqsw->stats_request_fail++;
+ 			retry--;
+ 			nss_qdisc_info("TX_NOT_OKAY, try again later\n");
+-			usleep_range(100, 200);
++			usleep_range_idle(100, 200);
+ 			continue;
+ 		}
+ 
+@@ -503,8 +522,15 @@ static void nss_qdisc_stats_sync_msg_tx(struct nss_qdisc_stats_wq *nqsw)
+ 		 */
+ 		if (!wait_event_timeout(nqsw->stats_resp_waitqueue, atomic_read(&nqsw->pending_stat_resp) == 0,
+ 					NSS_QDISC_COMMAND_TIMEOUT)) {
+-			nss_qdisc_error("Stats request command for %x timedout!\n", nq->qos_tag);
++			spin_lock_bh(&nss_qdisc_stats_list_lock);
++			if (!nqsw->req_in_flight) {
++				spin_unlock_bh(&nss_qdisc_stats_list_lock);
++				return;
++			}
++			nqsw->req_in_flight = false;
+ 			atomic_set(&nqsw->pending_stat_resp, 0);
++			spin_unlock_bh(&nss_qdisc_stats_list_lock);
++			nss_qdisc_error("Stats request command for %x timedout!\n", nq->qos_tag);
+ 			break;
+ 		}
+ 
+@@ -530,13 +556,6 @@ static void nss_qdisc_stats_sync_process_work(struct work_struct *work)
+ {
+ 	struct nss_qdisc_stats_wq *nqsw;
+ 
+-	/*
+-	 * Delay the next sync request by the configured delay. This will help
+-	 * to space the sync command requests to NSS and also ease the workload
+-	 * on the CPU
+-	 */
+-	usleep_range_idle(NSS_QDISC_STATS_SYNC_MANY_UDELAY - 100, NSS_QDISC_STATS_SYNC_MANY_UDELAY);
+-
+ 	spin_lock_bh(&nss_qdisc_stats_list_lock);
+ 	if (list_empty(&nss_qdisc_stats_list)) {
+ 		spin_unlock_bh(&nss_qdisc_stats_list_lock);
+@@ -546,10 +565,17 @@ static void nss_qdisc_stats_sync_process_work(struct work_struct *work)
+ 	 * Dequeue the work from the head of the list and process the statistics sync for it
+ 	 */
+ 	nqsw = list_first_entry(&nss_qdisc_stats_list, struct nss_qdisc_stats_wq, stats_list);
+-	list_del(&nqsw->stats_list);
++	list_del_init(&nqsw->stats_list);
+ 	atomic_add(1, &nqsw->pending_stat_work);
+ 	spin_unlock_bh(&nss_qdisc_stats_list_lock);
+ 
++	/*
++	 * Delay the next sync request by the configured delay. This will help
++	 * to space the sync command requests to NSS and also ease the workload
++	 * on the CPU
++	 */
++	usleep_range_idle(NSS_QDISC_STATS_SYNC_MANY_UDELAY - 100, NSS_QDISC_STATS_SYNC_MANY_UDELAY);
++
+ 	nss_qdisc_stats_sync_msg_tx(nqsw);
+ 
+ 	/*
+@@ -575,7 +601,7 @@ void nss_qdisc_stats_work_queue_exit(void)
+ bool nss_qdisc_stats_work_queue_init(void)
+ {
+ 
+-	nss_qdisc_stats_workqueue = create_singlethread_workqueue("nss_qdisc_stats_workqueue");
++	nss_qdisc_stats_workqueue = alloc_ordered_workqueue("nss_qdisc_stats_workqueue", 0);
+ 	if (!nss_qdisc_stats_workqueue) {
+ 		return false;
+ 	}
+@@ -618,7 +644,7 @@ void nss_qdisc_stats_sync_many_exit(struct nss_qdisc *nq)
+ 	 */
+ 	list_for_each_entry_safe(cursor, next, &nss_qdisc_stats_list, stats_list) {
+ 		if (nqsw == cursor) {
+-			list_del(&nqsw->stats_list);
++			list_del_init(&nqsw->stats_list);
+ 			spin_unlock_bh(&nss_qdisc_stats_list_lock);
+ 			nss_qdisc_info("Qdisc %px nq:%p found work queue %p", nq->qdisc, nq, nqsw);
+ 			goto free_mem;
+@@ -632,7 +658,7 @@ void nss_qdisc_stats_sync_many_exit(struct nss_qdisc *nq)
+ 	 * We will have to wait until we have received the pending response.
+ 	 */
+ cleanup:
+-	if (timer_delete(&nqsw->stats_get_timer) > 0) {
++	if (timer_delete_sync(&nqsw->stats_get_timer) > 0) {
+ 		/*
+ 		 * The timer was still active (counting down) when it was deleted.
+ 		 * Therefore we are sure that there are no pending stats request
+@@ -691,6 +717,7 @@ bool nss_qdisc_stats_sync_many_init(struct nss_qdisc *nq)
+ 	}
+ 	nq->stats_wq = nqsw;
+ 	nqsw->nq = nq;
++	INIT_LIST_HEAD(&nqsw->stats_list);
+ 	init_waitqueue_head(&nqsw->stats_work_waitqueue);
+ 	init_waitqueue_head(&nqsw->stats_resp_waitqueue);
+ 

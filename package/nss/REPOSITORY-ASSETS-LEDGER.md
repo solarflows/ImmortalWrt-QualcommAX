@@ -1,43 +1,46 @@
 # ImmortalWrt-QualcommAX 仓库四层资产全景总台账 (REPOSITORY-ASSETS-LEDGER.md)
 
-> **生效分支**：`nss-edma-main`（生产发布分支）  
-> **更新日期**：2026-11-28  
-> **文档定位**：本文档为本仓库面向多源上游协同（OpenWrt 官方 master、Julius 原生 NSS-EDMA、开源生态社区）的**核心资产确权与架构真理源**。明确定义 Layer 1 至 Layer 4 的职责边界、物理分支、锚点 Commit 与防护红线，从根本上杜绝版本同步过程中的代码覆盖、混淆视听与误判。
+> **生效分支**：`nss-edma-main`（生产发布总分支）  
+> **更新日期**：2026-11-30  
+> **文档定位**：本文档为本仓库面向多源上游协同（OpenWrt 官方 master、Julius 归档系 `vendor-archive` 自主演进、开源生态社区）的**核心资产确权与架构真理源**。自 2026-11-30 起，仓库采用**“线性原子 Cherry-Pick 分层栈 + `layer/*` 层边界书签”**模型，彻底取代旧版“按仓库/单体大提交硬分叉”模式。
 
 ---
 
-## 一、 顶层架构与四层梯形堆栈模型
+## 一、 顶层架构与线性 Cherry-Pick 分层栈
 
-本仓库采用单向递进的**梯形堆栈架构（Stacked Layer Architecture）**。上层物理依赖并继承下层，下层保持纯净独立；所有层级基于统一的 OpenWrt 官方基座顺序向上叠加，确保编译上下文完备与数学级等价。
+本仓库以 **`base/openwrt-upstream`** 为纯净起点，自底向上构成一条单线、可按模块/按层精确 `git cherry-pick` 的原子提交栈；`layer/*` 分支仅作为各层顶部的轻量化指针书签，`nss-edma-main` 汇总最终成果并专用于固件构建与 CI 派生（`nss-edma-rolling`）：
 
 ```text
 Default Project / ImmortalWrt-QualcommAX
 │
-├── [Layer 5: 生产发布总分支] ─────────────> 分支: nss-edma-main (HEAD, 发布/PR聚合入口)
+├── [Layer 5: 生产发布与驱动/UI 修复层] ──> 分支: nss-edma-main (HEAD, 4 原子提交)
+│   ├── qca-nss-drv (0011 并发/队列加固 + 0007/0011 修复)
+│   ├── qca-nss-clients (0007 qdisc htable/stats/bridge RCU 修复)
+│   ├── qca-nss-ecm (0001/0005 stats_sync 恢复 + 0970 conntrack 解耦)
+│   └── luci-app-nss-dashboard (NOC-Debug UI + 原生 ui.Dropdown/Checkbox 控件)
 │
-├── [Layer 4: 自研补丁与特性独立层] ──────> 分支: layer/custom-patches (1 Commit, 零污染隔离)
-│   ├── 自研 QSDK 修复补丁 (drv/0001,0006,0008..0010, ecm/0001,0004, clients/0001,0003,0005,0006)
-│   ├── 框架与生态加固 (include/host-build.mk, 0959 PPE 抑制, mac80211/firewall4/hostapd/uclient 等)
-│   ├── luci-app-nss-dashboard (自研工业级大盘组件, SPA架构, 微秒手风琴, 102px布局)
-│   └── SONiC FullCone NAT1 套件 (内核 984~986 模块, firewall4 适配补丁, WebUI 与控制前端)
+├── [Layer 4: 自研特性与上游吸收层] ──────> 分支: layer/custom-patches (aa517277bf, 3 原子提交)
+│   ├── e76e179073 feat(custom): QSDK/NSS 修复、0959 PPE 隔离、Dashboard、SONiC FullCone 与 mac80211 加固
+│   ├── b77f92de33 qualcommax: ipq807x: 切换 WLAN.HK.2.12 固件 (来自 Julius d84d2c4b34)
+│   └── aa517277bf mac80211: ath11k: 吸收复位重启/断连下线/RX-IRQ 稳定性修复 (含 401/900/999-933 适配)
 │
-├── [Layer 3: 开源社区调优层] ────────────> 分支: layer/community-tuning (5 Commits)
-│   ├── import(immortalwrt): 中国区本地化配置 (NTP 授时池, APK 软件源镜像)
-│   ├── import(immortalwrt): cpufreq 频率调节服务与 schedutil 默认调度
-│   ├── import(vikingyfy): nss_freq 芯片与协处理器底层锁频工具
-│   └── import(immortalwrt): autocore ARM64 负载均衡与状态监测
+├── [Layer 3: 开源社区调优层] ────────────> 分支: layer/community-tuning (632a5796ca, 4 原子提交)
+│   ├── f7da6c6e49 import(immortalwrt): 中国区本地化配置 (NTP 授时池, APK 软件源镜像)
+│   ├── d91e6654cb import(immortalwrt): cpufreq 频率调节服务与 schedutil 默认调度
+│   ├── 81bdb72464 import(vikingyfy): nss_freq 芯片与协处理器底层锁频工具
+│   └── 632a5796ca import(immortalwrt): autocore ARM64 负载均衡与状态监测
 │
-├── [Layer 2: 高通 NSS-EDMA 协处理器内联基盘] ──> 分支: layer/julius-nss-base (1 Commit)
-│   ├── package/nss/ (全套自包含内联驱动与微码固件: drv, ecm, clients, userspace, sqm, firmware)
-│   ├── target/linux/qualcommax/files/drivers/net/ (主线化 qca_edma / qca_ppe + 极简 NSS 导出钩子)
-│   ├── package/kernel/mac80211/patches/nss/ath11k/ (全套 30+ Wi-Fi NSS 直通卸载驱动补丁)
-│   └── target/linux/qualcommax/dts/ (IPQ807x / IPQ60xx NSS 协处理器设备树节点与 reserved-memory 拓扑)
+├── [Layer 2: 高通 NSS-EDMA 协处理器底座] ──> 分支: layer/julius-nss-base (417f3add99, 6 原子提交)
+│   ├── 679a7c8a18 nss-base(packages): package/nss/ 全套内联驱动/固件/用户态/LuCI + qca-ppe-nss/nat46
+│   ├── ecdd2f78ed nss-base(edma-ppe): 主线 qca_edma / qca_ppe 最小 NSS 契约钩子
+│   ├── 700b206231 nss-base(kernel): NSS ECM/qdisc/conntrack/ipmr 内核补丁与 kmod 菜单
+│   ├── 452d3cf57f nss-base(dts-targets): IPQ60xx/IPQ807x NSS DTS、时钟与 target 配置
+│   ├── ef70ba2350 nss-base(mac80211): ath11k NSS/wifili 直通卸载补丁与子系统适配
+│   └── 417f3add99 nss-base(misc): 其余基础构建与环境适配
 │
-└── [Layer 1: OpenWrt 官方通用代码底座] ───> 分支: base/openwrt-upstream (基准快照)
-    ├── 官方同步锚点: Commit 5fb8f35f60 (2026-11-28 已 Rolling 同步, Linux 6.18.64 / backports 7.2)
-    ├── Toolchain 工具链 (GCC 14, musl libc, autotools, cmake)
-    ├── target/linux/generic/ (Linux 6.18 通用内核基准、pending 补丁集)
-    └── 通用系统与服务包 (procd, uci, ubus, netifd, hostapd, dnsmasq, nftables 等)
+└── [Layer 1: OpenWrt 官方通用代码底座] ───> 分支: base/openwrt-upstream (5fb8f35f60)
+    ├── 官方同步锚点: Commit 5fb8f35f60 (2026-11-27, Linux 6.18.64 / backports 7.2, 0 魔改)
+    └── 冷备分支: backup/nss-edma-main_20261130 (2ddd250341)
 ```
 
 ---
@@ -139,10 +142,17 @@ Default Project / ImmortalWrt-QualcommAX
 
 ---
 
-## 三、 同步协作与防摩擦纪律
+## 三、 同步协作、Cherry-Pick 维护规程 (SOP) 与防摩擦纪律
 
-1. **版本演进铁律**：
-   * 任何面向上游 OpenWrt master 的同步，必须严格保持梯形依赖，自底向上平移或合并；
-   * 在合并过程中，**Layer 2（NSS 驱动树）与 Layer 4（自研业务资产）享有最高保护权**，绝不允许被官方 master 的通用代码或新版主机 PPE 驱动无端覆盖。
-2. **改动审计铁律**：
-   * 涉及 Layer 2、Layer 3 与 Layer 4 的任何新增补丁、重构或废弃，必须同步更新本文档与 `ECOSYSTEM-PATCHES-AUDIT.md`，杜绝任何“未备案黑盒代码”进入生产分支。
+1. **版本演进铁律（不追随 `ppe-nss` / `nss-wifi-drv` 路线）**：
+   * 本仓库维持 **`nss-edma-rework-vendor-archive` 衍生而来的 QSDK NSS 12.5 自主路线**，不引入 Julius `upstream/ppe-nss` 的 `nss-wifi-drv` 与主机侧 PPE 流表重构；
+   * 仅从外部按需挑选独立的底层修复（如 `WLAN.HK.2.12`、`ath11k` 稳定性补丁），且严守 `0959` Host PPE 隔离边界。
+2. **基于 Cherry-Pick 栈的日常维护操作**：
+   * **OpenWrt 换底同步**：将 `base/openwrt-upstream` 推进至新目标后，按序执行：
+     1. `git checkout -B nss-edma-main base/openwrt-upstream`
+     2. `git cherry-pick <Layer2 原子提交>`（`nss-base(packages)` 基本 0 冲突，冲突集中锁死在单个 `edma-ppe` 或 `dts` 提交）
+     3. `git cherry-pick <Layer3..Layer5>` 逐段搬运上层，并同步推进 `layer/*` 书签指针；
+   * **新增/剔除特性**：直接面向 `nss-edma-main` 做原子 `git cherry-pick <sha>` 或 `git revert <sha>`（必要时在对应层重排并顺延书签），无需重构整个底座；
+   * **重整前强制冷备**：每次批量变基或结构调整前，先打日期冷备分支（如 `backup/nss-edma-main_YYYYMMDD`），确认 `M910X` 编译验证通过后再更新主线指针。
+3. **改动审计铁律**：
+   * 涉及 Layer 2–Layer 5 的新增补丁、重构或废弃，必须同步更新本文档与 `ECOSYSTEM-PATCHES-AUDIT.md`。

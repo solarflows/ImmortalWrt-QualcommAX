@@ -14,7 +14,7 @@ var lastRadioTemps = {};
 var RADIO_TEMP_TTL = 3;
 
 function row(label, value, hint) {
-	var tdAttrs = { 'class': 'td left nss-ov-label' };
+	var tdAttrs = { 'class': 'td left nss-ov-label', 'width': '33%' };
 	if (hint) tdAttrs.title = hint;
 
 	return E('tr', { 'class': 'tr' }, [
@@ -114,6 +114,15 @@ return baseclass.extend({
 			]));
 		}
 
+		var ppeTotal = Number(d.ppe_v4_flows || 0) + Number(d.ppe_v6_flows || 0);
+		var ppeMax = Number(d.ppe_flow_max || 2048);
+		var ppePct = ppeMax > 0 ? Math.min(100, (ppeTotal * 100) / ppeMax) : 0;
+		loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'PPE 硬件流表使用率: ' + ppeTotal + '/' + ppeMax + ' (v4: ' + (d.ppe_v4_flows || 0) + ' / v6: ' + (d.ppe_v6_flows || 0) + ')' }, [
+			E('span', { 'class': 'nss-load-name' }, [ 'PPE 流表' ]),
+			chips.gpuTrack(ppePct, { okDefault: 'is-ok', label: ppePct.toFixed(1) + '%' }),
+			E('span', { 'class': 'nss-load-val' }, [ ppeTotal + '/' + ppeMax ])
+		]));
+
 		var computeLoadView = E('div', { 'class': 'nss-load-list' }, loadRows);
 
 		// 4. 流表与计数（4 列等宽键值矩阵）
@@ -122,16 +131,17 @@ return baseclass.extend({
 			: (rateBps >= 1e3) ? ((rateBps / 1e3).toFixed(1) + ' Kbps')
 			: (Math.round(rateBps) + ' bps');
 		var qDrops = Number(d.queue_drops || 0);
-		var aErrs = Number(d.alloc_errors || 0);
+		var aErrs = Number(d.alloc_errors || 0) + Number(d.ppe_fail || 0) + Number(d.unaligned_traps || 0);
+		var pbufFails = Number(d.pbuf_fails || 0);
 		var flowKvView = chips.kvGrid([
 			{ k: '实时吞吐', v: rateStr, color: 'var(--primary-color-high)', hint: 'NSS 硬件转发实时吞吐速率' },
 			{ k: 'ECM 并发', v: spec.conns.toLocaleString() + ' 流', hint: '高通 ECM 硬件加速活跃流表总量' },
 			{ k: '双栈分布', v: (d.ecm_v4 || 0) + ' / ' + (d.ecm_v6 || 0), hint: 'IPv4 / IPv6 硬件加速流数' },
-			{ k: 'PPE 硬表', v: 'v4:' + (d.ppe_v4_flows || 0) + ' / v6:' + (d.ppe_v6_flows || 0), hint: 'PPE + NSS 联合硬件转发表项数' },
+			{ k: 'PPE 硬表', v: 'v4:' + (d.ppe_v4_flows || 0) + '/v6:' + (d.ppe_v6_flows || 0), hint: 'PPE + NSS 联合硬件转发表项数 (' + ppeTotal + '/' + ppeMax + ')' },
 			{ k: 'TCP / UDP', v: (d.ecm_tcp || 0) + ' / ' + (d.ecm_udp || 0), hint: '传输层 TCP / UDP 活跃连接分布' },
-			{ k: 'Hash 命中', v: chips.fmtCompactCount(d.ipv4_hits) + '/' + chips.fmtCompactCount(d.ipv6_hits), hint: 'NSS IPv4 / IPv6 Hash 累计命中包数' },
+			{ k: 'Hash 命中', v: chips.fmtCompactCount(d.ipv4_hits) + '/' + chips.fmtCompactCount(d.ipv6_hits), hint: 'NSS IPv4 / IPv6 Hash 累计命中包数 | SKB 复用: ' + chips.fmtCompactCount(d.skb_reuse) },
 			{ k: '队列丢包', v: qDrops.toLocaleString(), color: qDrops > 0 ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: 'NSS 硬件队列异常丢包数' },
-			{ k: '缓冲错',   v: aErrs.toLocaleString(), color: aErrs > 0 ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: 'NBUF 缓冲池内存分配异常计数' }
+			{ k: '异常 / PBUF错', v: aErrs + ' / ' + chips.fmtCompactCount(pbufFails), color: (aErrs || pbufFails) ? 'var(--warn-color-high)' : 'var(--success-color-high)', hint: '分配/PPE溢出/未对齐异常 (' + aErrs + ') / PBUF 分配失败 (' + pbufFails.toLocaleString() + ')' }
 		], 4);
 
 		// 5. 硬件结温（旧版紧凑小徽章 + TTL 防抖缓存）

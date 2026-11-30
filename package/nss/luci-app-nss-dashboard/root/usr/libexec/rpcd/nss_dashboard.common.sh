@@ -295,9 +295,9 @@ add_dynamic_metrics() {
 	local wifi_offload=0
 	[ -d /sys/kernel/debug/ath11k ] && wifi_offload=1
 
-	local pbuf_def_free=0 pbuf_def_total=0 pbuf_ocm_free=0 pbuf_ocm_total=0
-	local ipv4_hits=0 ipv6_hits=0 pppoe_pkts=0 ppe_v4_flows=0 ppe_v6_flows=0
-	local queue_drops=0 alloc_errors=0
+	local pbuf_def_free=0 pbuf_def_total=0 pbuf_ocm_free=0 pbuf_ocm_total=0 pbuf_fails=0
+	local ipv4_hits=0 ipv6_hits=0 pppoe_pkts=0 ppe_v4_flows=0 ppe_v6_flows=0 ppe_fail=0 ppe_flow_max=2048
+	local queue_drops=0 alloc_errors=0 skb_reuse=0 unaligned_traps=0
 	local sqm_hw=0 sqm_eg_rate="" sqm_eg_fast=0 sqm_eg_codel=0 sqm_eg_drops=0
 	local sqm_ig_rate="" sqm_ig_fast=0 sqm_ig_codel=0 sqm_ig_drops=0
 	eval "$(lua -e '
@@ -316,6 +316,8 @@ add_dynamic_metrics() {
 		local n2h = {
 			n2h_pbuf_def_free_count = 0, n2h_pbuf_def_total_count = 0,
 			n2h_pbuf_ocm_free_count = 0, n2h_pbuf_ocm_total_count = 0,
+			n2h_pbuf_ocm_alloc_fail_payload = 0, n2h_pbuf_ocm_alloc_fail_nopayload = 0,
+			n2h_pbuf_def_alloc_fail_payload = 0, n2h_pbuf_def_alloc_fail_nopayload = 0,
 			n2h_queue_drops = 0,
 			["n2h_rx_queue[0]_drops"] = 0, ["n2h_rx_queue[1]_drops"] = 0,
 			["n2h_rx_queue[2]_drops"] = 0, ["n2h_rx_queue[3]_drops"] = 0
@@ -325,7 +327,7 @@ add_dynamic_metrics() {
 		local drv = {
 			drv_nbuf_alloc_errors = 0, drv_paged_buf_alloc_errors = 0,
 			["drv_tx_queue_full[0]"] = 0, ["drv_tx_queue_full[1]"] = 0,
-			drv_rx_bad_desciptor = 0
+			drv_rx_bad_desciptor = 0, drv_tx_buffers_reuse = 0
 		}
 		parse_kv("/sys/kernel/debug/qca-nss-drv/stats/drv", drv)
 
@@ -356,17 +358,36 @@ add_dynamic_metrics() {
 		}
 		parse_kv("/sys/kernel/debug/qca-nss-drv/stats/pppoe", ppp)
 
-		local ppe_v4, ppe_v6 = 0, 0
+		local ppe_v4, ppe_v6, ppe_fail = 0, 0, 0
 		local pf = io.open("/sys/kernel/debug/qca-nss-drv/stats/ppe/connection", "r")
 		if pf then
 			for line in pf:lines() do
-				local v4 = line:match("ppe_v4 routed flows%s*=%s*(%d+)")
-				if v4 then ppe_v4 = tonumber(v4) or 0 end
-				local v6 = line:match("ppe_v6 routed flows%s*=%s*(%d+)")
-				if v6 then ppe_v6 = tonumber(v6) or 0 end
+				local v4r = line:match("ppe_v4 routed flows%s*=%s*(%d+)")
+				if v4r then ppe_v4 = ppe_v4 + (tonumber(v4r) or 0) end
+				local v4b = line:match("ppe_v4 bridge flows%s*=%s*(%d+)")
+				if v4b then ppe_v4 = ppe_v4 + (tonumber(v4b) or 0) end
+				local v6r = line:match("ppe_v6 routed flows%s*=%s*(%d+)")
+				if v6r then ppe_v6 = ppe_v6 + (tonumber(v6r) or 0) end
+				local v6b = line:match("ppe_v6 bridge flows%s*=%s*(%d+)")
+				if v6b then ppe_v6 = ppe_v6 + (tonumber(v6b) or 0) end
+				local pfail = line:match("ppe_conn fail.-=%s*(%d+)")
+				if pfail then ppe_fail = ppe_fail + (tonumber(pfail) or 0) end
 			end
 			pf:close()
 		end
+
+		local unaligned_traps = 0
+		local uf = io.open("/sys/kernel/debug/qca-nss-drv/stats/unaligned", "r")
+		if uf then
+			for line in uf:lines() do
+				local ut = line:match("total unaligned traps:%s*(%d+)")
+				if ut then unaligned_traps = unaligned_traps + (tonumber(ut) or 0) end
+			end
+			uf:close()
+		end
+
+		local pbuf_fails = n2h.n2h_pbuf_ocm_alloc_fail_payload + n2h.n2h_pbuf_ocm_alloc_fail_nopayload
+			+ n2h.n2h_pbuf_def_alloc_fail_payload + n2h.n2h_pbuf_def_alloc_fail_nopayload
 
 		local qdrops = n2h.n2h_queue_drops
 			+ n2h["n2h_rx_queue[0]_drops"] + n2h["n2h_rx_queue[1]_drops"]
@@ -438,20 +459,25 @@ add_dynamic_metrics() {
 		end
 
 		print(string.format(
-			"pbuf_def_free=%d pbuf_def_total=%d pbuf_ocm_free=%d pbuf_ocm_total=%d " ..
-			"ipv4_hits=%.0f ipv6_hits=%.0f pppoe_pkts=%.0f ppe_v4_flows=%d ppe_v6_flows=%d " ..
-			"queue_drops=%d alloc_errors=%d sqm_hw=%d " ..
+			"pbuf_def_free=%d pbuf_def_total=%d pbuf_ocm_free=%d pbuf_ocm_total=%d pbuf_fails=%d " ..
+			"ipv4_hits=%.0f ipv6_hits=%.0f pppoe_pkts=%.0f ppe_v4_flows=%d ppe_v6_flows=%d ppe_fail=%d " ..
+			"queue_drops=%d alloc_errors=%d skb_reuse=%.0f unaligned_traps=%d sqm_hw=%d " ..
 			"sqm_eg_rate=%q sqm_eg_fast=%d sqm_eg_codel=%d sqm_eg_drops=%d " ..
 			"sqm_ig_rate=%q sqm_ig_fast=%d sqm_ig_codel=%d sqm_ig_drops=%d",
 			n2h.n2h_pbuf_def_free_count, n2h.n2h_pbuf_def_total_count,
-			n2h.n2h_pbuf_ocm_free_count, n2h.n2h_pbuf_ocm_total_count,
+			n2h.n2h_pbuf_ocm_free_count, n2h.n2h_pbuf_ocm_total_count, pbuf_fails,
 			ip4.ipv4_hash_hits, ip6.ipv6_hash_hits,
 			ppp.pppoe_rx_packets + ppp.pppoe_tx_packets,
-			ppe_v4, ppe_v6, qdrops, aerrs, sqm_hw,
+			ppe_v4, ppe_v6, ppe_fail, qdrops, aerrs, drv.drv_tx_buffers_reuse, unaligned_traps, sqm_hw,
 			eg_rate, eg_fast, eg_codel, eg_drops,
 			ig_rate, ig_fast, ig_codel, ig_drops
 		))
 	' 2>/dev/null)"
+
+	case "$(probe_soc)" in
+		*807*) ppe_flow_max=4096 ;;
+		*)     ppe_flow_max=2048 ;;
+	esac
 
 	# 冲突标志随模块探测走 30s TTL 缓存（见 probe_modules_state），
 	# 此处只需确保已探测——add_modules_object 末尾的调用会命中缓存
@@ -513,13 +539,18 @@ add_dynamic_metrics() {
 	json_add_int "pbuf_def_total" "${pbuf_def_total:-0}"
 	json_add_int "pbuf_ocm_free" "${pbuf_ocm_free:-0}"
 	json_add_int "pbuf_ocm_total" "${pbuf_ocm_total:-0}"
+	json_add_int "pbuf_fails" "${pbuf_fails:-0}"
 	json_add_double "ipv4_hits" "${ipv4_hits:-0}"
 	json_add_double "ipv6_hits" "${ipv6_hits:-0}"
 	json_add_double "pppoe_pkts" "${pppoe_pkts:-0}"
 	json_add_int "ppe_v4_flows" "${ppe_v4_flows:-0}"
 	json_add_int "ppe_v6_flows" "${ppe_v6_flows:-0}"
+	json_add_int "ppe_flow_max" "${ppe_flow_max:-2048}"
+	json_add_int "ppe_fail" "${ppe_fail:-0}"
 	json_add_int "queue_drops" "${queue_drops:-0}"
 	json_add_int "alloc_errors" "${alloc_errors:-0}"
+	json_add_double "skb_reuse" "${skb_reuse:-0}"
+	json_add_int "unaligned_traps" "${unaligned_traps:-0}"
 	json_add_int "sqm_hw" "${sqm_hw:-0}"
 	json_add_string "sqm_eg_rate" "${sqm_eg_rate:-}"
 	json_add_int "sqm_eg_fast" "${sqm_eg_fast:-0}"

@@ -147,6 +147,37 @@ get_flows() {
 		local n = 0
 		local jc = require("luci.jsonc")
 
+		local function compress_v6(ip)
+			local parts = {}
+			for seg in ip:gmatch("([^:]+)") do
+				local hex = seg:gsub("^0+", "")
+				parts[#parts + 1] = (hex == "") and "0" or hex
+			end
+			if #parts ~= 8 then return ip end
+			local best_i, best_len, cur_i, cur_len = 0, 0, 0, 0
+			for i = 1, 8 do
+				if parts[i] == "0" then
+					if cur_i == 0 then cur_i = i end
+					cur_len = cur_len + 1
+					if cur_len > best_len then best_i, best_len = cur_i, cur_len end
+				else
+					cur_i, cur_len = 0, 0
+				end
+			end
+			if best_len < 2 then return table.concat(parts, ":") end
+			local left = {}
+			for i = 1, best_i - 1 do left[#left + 1] = parts[i] end
+			local right = {}
+			for i = best_i + best_len, 8 do right[#right + 1] = parts[i] end
+			return table.concat(left, ":") .. "::" .. table.concat(right, ":")
+		end
+
+		local state_short = {
+			ESTABLISHED = "E", TIME_WAIT = "TW", SYN_SENT = "SS",
+			SYN_RECV = "SR", FIN_WAIT = "FW", CLOSE_WAIT = "CW",
+			LAST_ACK = "LA", CLOSE = "CL"
+		}
+
 		for line in f:lines() do
 			local fam = (line:sub(1, 4) == "ipv6") and 6 or 4
 			local proto = line:match("^%S+%s+%d+%s+(%S+)") or "tcp"
@@ -167,19 +198,14 @@ get_flows() {
 						-- Keep active ESTABLISHED/ASSURED/OFFLOAD flows across nlbwmon 30s counter resets even when pkts == 0
 						if tot_p > 0 or is_offload or (not is_unreplied and (is_assured or state == "ESTABLISHED")) then
 							local mark = tonumber(line:match("mark=(%d+)")) or 0
+							if fam == 6 then
+								s1 = compress_v6(s1)
+								d1 = compress_v6(d1)
+							end
+							local st = state_short[state] or state
 							n = n + 1
-							items[n] = {
-								fam,
-								proto,
-								s1,
-								tonumber(sp1),
-								d1,
-								tonumber(dp1),
-								tot_p,
-								tonumber(b1) + tonumber(b2),
-								mark,
-								state
-							}
+							items[n] = string.format("%d|%s|%s|%s|%s|%s|%d|%.0f|%d|%s",
+								fam, proto, s1, sp1, d1, dp1, tot_p, tonumber(b1) + tonumber(b2), mark, st)
 						end
 					end
 				end

@@ -306,7 +306,7 @@
 	border-collapse: collapse;
 }
 #nss-status-table td.nss-ov-label {
-	width: 132px;
+	width: 33%;
 	white-space: nowrap;
 }
 
@@ -889,13 +889,17 @@
 
 :is(.nss-dashboard-spa, #nss-status-table) .nss-kmod-grid {
 	display: grid;
-	grid-template-columns: repeat(4, 116px);
+	grid-template-columns: repeat(auto-fill, 116px);
 	gap: 6px;
+	width: 100%;
+	max-width: 482px;
 }
 :is(.nss-dashboard-spa, #nss-status-table) .nss-temp-badges {
 	display: grid;
-	grid-template-columns: repeat(3, 102px);
+	grid-template-columns: repeat(auto-fill, 116px);
 	gap: 6px;
+	width: 100%;
+	max-width: 360px;
 }
 :is(.nss-dashboard-spa, #nss-status-table) .nss-kmod-grid > .badge,
 :is(.nss-dashboard-spa, #nss-status-table) .nss-temp-badges > .badge {
@@ -919,7 +923,7 @@
 		grid-template-columns: repeat(2, 116px);
 	}
 	:is(.nss-dashboard-spa, #nss-status-table) .nss-temp-badges {
-		grid-template-columns: repeat(2, 102px);
+		grid-template-columns: repeat(2, 116px);
 	}
 }
 :is(.nss-dashboard-spa, #nss-status-table) .badge {
@@ -937,11 +941,11 @@
 	flex-direction: column;
 	gap: 5px;
 	width: 100%;
-	max-width: 560px;
+	max-width: 722px;
 }
 :is(.nss-dashboard-spa, #nss-status-table) .nss-load-row {
 	display: grid;
-	grid-template-columns: 74px minmax(84px, 148px) minmax(0, 1fr);
+	grid-template-columns: 74px minmax(120px, 240px) minmax(0, 1fr);
 	align-items: center;
 	gap: 8px;
 	font-size: 11.5px;
@@ -963,17 +967,13 @@
 
 :is(.nss-dashboard-spa, #nss-status-table) .nss-kv-grid {
 	display: grid;
-	grid-template-columns: repeat(4, minmax(0, 1fr));
-	gap: 6px 10px;
+	grid-template-columns: repeat(auto-fill, minmax(min(176px, 100%), 176px));
+	gap: 6px;
+	width: 100%;
+	max-width: 722px;
 }
 :is(.nss-dashboard-spa, #nss-status-table) .nss-kv-grid.cols-3 {
-	grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-@media screen and (max-width: 900px) {
-	:is(.nss-dashboard-spa, #nss-status-table) .nss-kv-grid,
-	:is(.nss-dashboard-spa, #nss-status-table) .nss-kv-grid.cols-3 {
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-	}
+	max-width: 540px;
 }
 :is(.nss-dashboard-spa, #nss-status-table) .nss-kv-cell {
 	display: flex;
@@ -1024,9 +1024,15 @@
 	font-weight: 700;
 }
 
+.nss-dashboard-spa .nss-row-table {
+	table-layout: fixed;
+	width: 100%;
+}
+.nss-dashboard-spa .nss-sqm-table {
+	max-width: 722px;
+}
 .nss-dashboard-spa .nss-row-table .nss-row-key {
-	width: 175px;
-	min-width: 150px;
+	width: 33%;
 	vertical-align: top;
 	padding-top: 10px;
 	font-weight: 600;

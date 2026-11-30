@@ -39,11 +39,6 @@ var callGetFlows = rpc.declare({
 	method: 'getFlows'
 });
 
-var callDeviceStatusAll = rpc.declare({
-	object: 'network.device',
-	method: 'status'
-});
-
 var callHostHints = rpc.declare({
 	object: 'luci-rpc',
 	method: 'getHostHints'
@@ -655,7 +650,7 @@ function buildMultiSvgTrend(seriesList) {
 // ── 3. 子卡 A：状态总览 (Status - Carrier NOC-Debug 按行分区) ──
 function statusRow(label, hint, content) {
 	return E('tr', { 'class': 'tr' }, [
-		E('td', { 'class': 'td left nss-row-key', 'title': hint || '' }, [
+		E('td', { 'class': 'td left nss-row-key', 'width': '33%', 'title': hint || '' }, [
 			label,
 			hint ? E('small', {}, [ hint ]) : null
 		]),
@@ -929,6 +924,14 @@ function renderStatusCard(d, p) {
 			E('span', { 'class': 'nss-load-val' }, [ ocmUsed + '/' + ocmTot ])
 		]));
 	}
+	var ppeTotal = Number(d.ppe_v4_flows || 0) + Number(d.ppe_v6_flows || 0);
+	var ppeMax = Number(d.ppe_flow_max || 2048);
+	var ppePct = ppeMax > 0 ? Math.min(100, (ppeTotal * 100) / ppeMax) : 0;
+	loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'PPE 硬件流表使用率: ' + ppeTotal + '/' + ppeMax + ' (v4: ' + (d.ppe_v4_flows || 0) + ' / v6: ' + (d.ppe_v6_flows || 0) + ')' }, [
+		E('span', { 'class': 'nss-load-name' }, [ 'PPE 流表' ]),
+		chips.gpuTrack(ppePct, { okDefault: 'is-ok', label: ppePct.toFixed(1) + '%' }),
+		E('span', { 'class': 'nss-load-val' }, [ ppeTotal + '/' + ppeMax ])
+	]));
 	var computeLoadView = E('div', { 'class': 'nss-load-list' }, loadRows);
 
 	// 3. kmod 加速模块 (4×2 简洁颜色徽章 + hover tooltip)
@@ -937,20 +940,21 @@ function renderStatusCard(d, p) {
 	// 4. 流表与加速引擎 (4列 KV)
 	var qDrops = Number(d.queue_drops || 0);
 	var aErrs = Number(d.alloc_errors || 0);
-	var flowEngineView = E('div', { 'style': 'display:flex; flex-direction:column; gap:8px;' }, [
-		chips.kvGrid([
-			{ k: '实时吞吐',   v: fmtRate(activeRateBps), color: 'var(--primary-color-high)', hint: _('NSS 硬件转发实时线速吞吐') },
-			{ k: 'ECM 活跃流', v: spec.conns + ' (' + (d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0) + ')', hint: '高通 ECM 硬件加速活跃流数 (IPv4: ' + (d.ecm_v4 || 0) + ' / IPv6: ' + (d.ecm_v6 || 0) + ')' },
-			{ k: 'TCP / UDP',  v: (d.ecm_tcp || 0) + ' / ' + (d.ecm_udp || 0), hint: _('活跃流按传输层协议分布') },
-			{ k: 'PPE 硬表',   v: 'v4:' + (d.ppe_v4_flows || 0) + ' / v6:' + (d.ppe_v6_flows || 0), hint: _('PPE + NSS 联合硬件转发表项数') }
-		], 4),
-		chips.kvGrid([
-			{ k: 'ipv4_hash_hits', v: chips.fmtCompactCount(d.ipv4_hits), hint: 'stats/ipv4: ' + Number(d.ipv4_hits || 0).toLocaleString() + ' pkts' },
-			{ k: 'ipv6_hash_hits', v: chips.fmtCompactCount(d.ipv6_hits), hint: 'stats/ipv6: ' + Number(d.ipv6_hits || 0).toLocaleString() + ' pkts' },
-			{ k: 'pppoe_rx_tx',    v: chips.fmtCompactCount(d.pppoe_pkts), hint: 'stats/pppoe: ' + Number(d.pppoe_pkts || 0).toLocaleString() + ' pkts' },
-			{ k: '丢包 / 异常',    v: qDrops + ' / ' + aErrs, color: (qDrops || aErrs) ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: _('全队列丢包 / NBUF 分配错误') }
-		], 4)
-	]);
+	var pbufFails = Number(d.pbuf_fails || 0);
+	var ppeFail = Number(d.ppe_fail || 0);
+	var unalign = Number(d.unaligned_traps || 0);
+	var totErrs = aErrs + ppeFail + unalign;
+	var errTitle = '队列丢包: ' + qDrops + ' | 缓冲分配错: ' + aErrs + ' | PBUF 分配失败: ' + pbufFails + ' | PPE 溢出: ' + ppeFail + ' | 未对齐陷阱: ' + unalign + ' | SKB 复用: ' + chips.fmtCompactCount(d.skb_reuse);
+	var flowEngineView = chips.kvGrid([
+		{ k: '实时吞吐',   v: fmtRate(activeRateBps), color: 'var(--primary-color-high)', hint: _('NSS 硬件转发实时线速吞吐') },
+		{ k: 'ECM 活跃流', v: spec.conns + ' (' + (d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0) + ')', hint: '高通 ECM 硬件加速活跃流数 (IPv4: ' + (d.ecm_v4 || 0) + ' / IPv6: ' + (d.ecm_v6 || 0) + ')' },
+		{ k: 'TCP / UDP',  v: (d.ecm_tcp || 0) + ' / ' + (d.ecm_udp || 0), hint: _('活跃流按传输层协议分布') },
+		{ k: 'PPE 硬表',   v: 'v4:' + (d.ppe_v4_flows || 0) + '/v6:' + (d.ppe_v6_flows || 0), hint: 'PPE + NSS 联合硬件转发表项数 (' + ppeTotal + '/' + ppeMax + ')' },
+		{ k: 'ipv4_hash_hits', v: chips.fmtCompactCount(d.ipv4_hits), hint: 'stats/ipv4: ' + Number(d.ipv4_hits || 0).toLocaleString() + ' pkts | SKB 复用: ' + chips.fmtCompactCount(d.skb_reuse) },
+		{ k: 'ipv6_hash_hits', v: chips.fmtCompactCount(d.ipv6_hits), hint: 'stats/ipv6: ' + Number(d.ipv6_hits || 0).toLocaleString() + ' pkts' },
+		{ k: 'PBUF 失败',      v: chips.fmtCompactCount(pbufFails), color: pbufFails ? 'var(--warn-color-high)' : 'var(--success-color-high)', hint: 'N2H OCM/DDR PBUF 分配失败累计: ' + pbufFails.toLocaleString() + ' | pppoe_rx_tx: ' + chips.fmtCompactCount(d.pppoe_pkts) },
+		{ k: '丢包 / 异常',    v: qDrops + ' / ' + totErrs, color: (qDrops || totErrs) ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: errTitle }
+	], 4);
 
 	// 5. SQM 硬件队列
 	var sqmView = null;
@@ -1102,36 +1106,27 @@ function renderControlCard(s, d, p, onSaved) {
 }
 
 // ── 5. 子卡 C：端口线速 (Ports) ──
-/* netifd 设备状态单次批量拉取（原先每端口一次 ubus 调用）：
-   无参 status 返回 { netdev: {up, carrier, speed, statistics} } 全设备映射 */
+/* 直接使用 getPorts 已返回的 /sys/class/net speed/carrier/statistics，省去每周期 20KB network.device.status 全量调用 */
 function fetchPortStats(portsData) {
 	var ports = portsData.ports || [];
-	if (!ports.length) return Promise.resolve(portsData);
-
-	return L.resolveDefault(callDeviceStatusAll(), {}).then(function(devMap) {
-		ports.forEach(function(p) {
-			var dev = devMap[p.netdev];
-			if (!dev) return;
-
-			if (dev.carrier === false || dev.up === false) {
-				p.link_down = true; /* 布尔哨兵，替代翻译串比较 */
-				p.speed = _('未连接');
-			} else if (dev.speed) {
-				var numSp = parseInt(String(dev.speed).replace(/[FfHh]/g, '')) || 0;
-				if (numSp >= 10000) p.speed = '10G';
-				else if (numSp >= 2500) p.speed = '2.5G';
-				else if (numSp == 1000) p.speed = '1000M';
-				else if (numSp > 1000) p.speed = (numSp / 1000).toFixed(1) + 'G';
-				else if (numSp > 0) p.speed = numSp + 'M';
-				else p.speed = String(dev.speed);
-			}
-			if (dev.statistics) {
-				if (dev.statistics.rx_bytes != null) p.rx_bytes = dev.statistics.rx_bytes;
-				if (dev.statistics.tx_bytes != null) p.tx_bytes = dev.statistics.tx_bytes;
-			}
-		});
-		return portsData;
+	ports.forEach(function(p) {
+		var numSp = parseInt(String(p.speed || 0), 10) || 0;
+		if (p.carrier === 0 || numSp <= 0) {
+			p.link_down = true;
+			p.speed = _('未连接');
+		} else if (numSp >= 10000) {
+			p.speed = '10G';
+		} else if (numSp >= 2500) {
+			p.speed = '2.5G';
+		} else if (numSp === 1000) {
+			p.speed = '1000M';
+		} else if (numSp > 1000) {
+			p.speed = (numSp / 1000).toFixed(1) + 'G';
+		} else {
+			p.speed = numSp + 'M';
+		}
 	});
+	return Promise.resolve(portsData);
 }
 
 var PORT_COLS = [
@@ -1560,20 +1555,27 @@ function processFlowsData(d, hostHints) {
 		v6Prefixes = routerCtxCache.v6Prefixes || [];
 	}
 
+	var FLOW_STATE_EXPAND = {
+		E: 'ESTABLISHED', TW: 'TIME_WAIT', SS: 'SYN_SENT',
+		SR: 'SYN_RECV', FW: 'FIN_WAIT', CW: 'CLOSE_WAIT',
+		LA: 'LAST_ACK', CL: 'CLOSE'
+	};
 	var normalizedFlows = [];
 	var tupleList = Array.isArray(d.data) ? d.data : [];
 	for (var ti = 0; ti < tupleList.length; ti++) {
-		var t = tupleList[ti];
-		var fam = (t[0] === 6) ? 'ipv6' : 'ipv4';
+		var rawRow = tupleList[ti];
+		var t = (typeof rawRow === 'string') ? rawRow.split('|') : rawRow;
+		var fam = (Number(t[0]) === 6) ? 'ipv6' : 'ipv4';
 		var pStr = String(t[1] || 'TCP').toUpperCase();
 		var rSrc = String(t[2] || '');
-		var sp = t[3] || '';
+		var sp = Number(t[3]) || '';
 		var rDst = String(t[4] || '');
-		var dp = t[5] || '';
-		var pCount = parseInt(t[6]) || 0;
-		var bCount = parseInt(t[7]) || 0;
-		var mark = parseInt(t[8]) || 0;
-		var state = String(t[9] || '');
+		var dp = Number(t[5]) || '';
+		var pkts = Number(t[6]) || 0;
+		var bytes = Number(t[7]) || 0;
+		var mark = Number(t[8]) || 0;
+		var rawSt = String(t[9] || '');
+		var stateStr = FLOW_STATE_EXPAND[rawSt] || rawSt;
 
 		normalizedFlows.push({
 			key: pStr + '_' + rSrc + ':' + sp + '_' + rDst + ':' + dp,
@@ -1585,10 +1587,10 @@ function processFlowsData(d, hostHints) {
 			dstRaw: rDst,
 			dport: dp,
 			dst: formatEndpoint(rDst, dp),
-			pkts: pCount,
-			bytes: bCount,
+			pkts: pkts,
+			bytes: bytes,
 			mark: mark,
-			state: state
+			state: stateStr
 		});
 	}
 

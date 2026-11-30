@@ -1,0 +1,688 @@
+From: Husky <hyiy666@gmail.com>
+Subject: [PATCH] qca-nss-drv: harden sync RPCs, handler barriers and workqueues
+
+- Replace per-call stack sync_data in nss_tx_msg_sync.c with module-static
+  mutex/spinlock/sequence-guarded completion to eliminate double-stack UAF.
+- Add missing reinit_completion() under held semaphore before TX in
+  nss_if.c, nss_ppe.c, nss_rps.c, nss_virt_if.c, nss_rmnet_rx.c, nss_n2h.c.
+- Add READ_ONCE/WRITE_ONCE and smp_wmb/smp_rmb barriers in nss_core.c
+  handler registration/dispatch and reorder unregister_subsys_dp() after
+  handler unregister in 6 subsystem modules.
+- Replace global nss_work/GFP_ATOMIC in nss_init.c sysctl handlers with
+  local GFP_KERNEL allocations and modernize workqueue allocators in
+  nss_init.c, nss_coredump.c, and nss_data_plane_common.c.
+
+Signed-off-by: Husky <hyiy666@gmail.com>
+---
+diff --git a/nss_bridge.c b/nss_bridge.c
+index 379a307..6ccac3d 100644
+--- a/nss_bridge.c
++++ b/nss_bridge.c
+@@ -448,11 +448,11 @@ void nss_bridge_unregister(uint32_t if_num)
+ 
+ 	nss_assert(nss_bridge_verify_if_num(if_num));
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	nss_top_main.bridge_callback = NULL;
+ 
+ 	nss_core_unregister_handler(nss_ctx, if_num);
++
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+ }
+ EXPORT_SYMBOL(nss_bridge_unregister);
+ 
+diff --git a/nss_core.c b/nss_core.c
+index d2bc2d6..991de55 100644
+--- a/nss_core.c
++++ b/nss_core.c
+@@ -216,12 +216,12 @@ uint32_t nss_core_register_msg_handler(struct nss_ctx_instance *nss_ctx, uint32_
+ 	/*
+ 	 * Check if already registered
+ 	 */
+-	if (nss_ctx->nss_rx_interface_handlers[interface].msg_cb) {
++	if (READ_ONCE(nss_ctx->nss_rx_interface_handlers[interface].msg_cb)) {
+ 		nss_warning("Error - Duplicate Interface CB Registered for interface %d\n", interface);
+ 		return NSS_CORE_STATUS_FAILURE;
+ 	}
+ 
+-	nss_ctx->nss_rx_interface_handlers[interface].msg_cb = msg_cb;
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].msg_cb, msg_cb);
+ 
+ 	return NSS_CORE_STATUS_SUCCESS;
+ }
+@@ -240,7 +240,7 @@ uint32_t nss_core_unregister_msg_handler(struct nss_ctx_instance *nss_ctx, uint3
+ 		return NSS_CORE_STATUS_FAILURE;
+ 	}
+ 
+-	nss_ctx->nss_rx_interface_handlers[interface].msg_cb = NULL;
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].msg_cb, NULL);
+ 
+ 	return NSS_CORE_STATUS_SUCCESS;
+ }
+@@ -265,13 +265,14 @@ uint32_t nss_core_register_handler(struct nss_ctx_instance *nss_ctx, uint32_t in
+ 	/*
+ 	 * Check if already registered
+ 	 */
+-	if (nss_ctx->nss_rx_interface_handlers[interface].cb != NULL) {
++	if (READ_ONCE(nss_ctx->nss_rx_interface_handlers[interface].cb) != NULL) {
+ 		nss_warning("Error - Duplicate Interface CB Registered for interface %d\n", interface);
+ 		return NSS_CORE_STATUS_FAILURE;
+ 	}
+ 
+-	nss_ctx->nss_rx_interface_handlers[interface].cb = cb;
+-	nss_ctx->nss_rx_interface_handlers[interface].app_data = app_data;
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].app_data, app_data);
++	smp_wmb();
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].cb, cb);
+ 
+ 	return NSS_CORE_STATUS_SUCCESS;
+ }
+@@ -290,8 +291,9 @@ uint32_t nss_core_unregister_handler(struct nss_ctx_instance *nss_ctx, uint32_t
+ 		return NSS_CORE_STATUS_FAILURE;
+ 	}
+ 
+-	nss_ctx->nss_rx_interface_handlers[interface].cb = NULL;
+-	nss_ctx->nss_rx_interface_handlers[interface].app_data = NULL;
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].cb, NULL);
++	smp_wmb();
++	WRITE_ONCE(nss_ctx->nss_rx_interface_handlers[interface].app_data, NULL);
+ 
+ 	return NSS_CORE_STATUS_SUCCESS;
+ }
+@@ -464,14 +466,15 @@ void nss_core_handle_nss_status_pkt(struct nss_ctx_instance *nss_ctx, struct sk_
+ 		return;
+ 	}
+ 
+-	cb = nss_ctx->nss_rx_interface_handlers[nss_if].cb;
+-	app_data = nss_ctx->nss_rx_interface_handlers[nss_if].app_data;
+-
++	cb = READ_ONCE(nss_ctx->nss_rx_interface_handlers[nss_if].cb);
+ 	if (!cb) {
+ 		nss_warning("%px: Callback not registered for interface %d", nss_ctx, nss_if);
+ 		return;
+ 	}
+ 
++	smp_rmb();
++	app_data = READ_ONCE(nss_ctx->nss_rx_interface_handlers[nss_if].app_data);
++
+ 	/*
+ 	 * A response is filled into the request's buffer without ncm->len
+ 	 * being rewritten, so the receive buffer is the only length that
+diff --git a/nss_coredump.c b/nss_coredump.c
+index f791d06..6cc3eb9 100644
+--- a/nss_coredump.c
++++ b/nss_coredump.c
+@@ -69,7 +69,7 @@ static void nss_coredump_wait(struct work_struct *work)
+  */
+ int nss_coredump_init_delay_work(void)
+ {
+-	coredump_workqueue = create_singlethread_workqueue("coredump_wait");
++	coredump_workqueue = alloc_ordered_workqueue("coredump_wait", 0);
+ 	if (!coredump_workqueue) {
+ 		nss_warning("can't set wait: hopefully all int will come\n");
+ 		return -ENOMEM;
+diff --git a/nss_data_plane/nss_data_plane_common.c b/nss_data_plane/nss_data_plane_common.c
+index 35cf41a..4cfb729 100644
+--- a/nss_data_plane/nss_data_plane_common.c
++++ b/nss_data_plane/nss_data_plane_common.c
+@@ -72,7 +72,7 @@ bool nss_data_plane_schedule_registration(void)
+  */
+ int nss_data_plane_init_delay_work(void)
+ {
+-	nss_data_plane_workqueue = create_singlethread_workqueue("nss_data_plane_workqueue");
++	nss_data_plane_workqueue = alloc_ordered_workqueue("nss_data_plane_workqueue", 0);
+ 	if (!nss_data_plane_workqueue) {
+ 		nss_warning("Can't allocate workqueue\n");
+ 		return -ENOMEM;
+diff --git a/nss_if.c b/nss_if.c
+index 9af0923..4e36853 100644
+--- a/nss_if.c
++++ b/nss_if.c
+@@ -68,6 +68,7 @@ nss_tx_status_t nss_if_msg_sync(struct nss_ctx_instance *nss_ctx, struct nss_if_
+ 
+ 	down(&nss_if.sem);
+ 
++	reinit_completion(&nss_if.complete);
+ 	status = nss_if_tx_msg(nss_ctx, nim);
+ 	if (status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: nss_if_msg failed\n", nss_ctx);
+diff --git a/nss_igs.c b/nss_igs.c
+index 057d0e7..c564c8b 100644
+--- a/nss_igs.c
++++ b/nss_igs.c
+@@ -110,14 +110,14 @@ void nss_igs_unregister_if(uint32_t if_num)
+ 	nss_assert(nss_ctx);
+ 	nss_assert(nss_igs_verify_if_num(if_num));
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	nss_core_unregister_handler(nss_ctx, if_num);
+ 	status = nss_core_unregister_msg_handler(nss_ctx, if_num);
+ 	if (status != NSS_CORE_STATUS_SUCCESS) {
+ 		nss_warning("%px: Not able to unregister handler for interface %d with NSS core\n", nss_ctx, if_num);
+ 	}
+ 
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
++
+ 	nss_igs_stats_reset(if_num);
+ }
+ EXPORT_SYMBOL(nss_igs_unregister_if);
+diff --git a/nss_init.c b/nss_init.c
+index 4969b1b..2495168 100644
+--- a/nss_init.c
++++ b/nss_init.c
+@@ -207,21 +207,23 @@ static int nss_current_freq_handler(const struct ctl_table *ctl, int write, void
+ 	nss_runtime_samples.freq_scale_index = i;
+ 	nss_runtime_samples.initialized = 1;
+ 
+-	nss_work = (nss_work_t *)kmalloc(sizeof(nss_work_t), GFP_ATOMIC);
+-	if (!nss_work) {
+-		nss_info("NSS Freq WQ kmalloc fail");
+-		return ret;
+-	}
+-	INIT_WORK((struct work_struct *)nss_work, nss_hal_wq_function);
+-	nss_work->frequency = nss_cmd_buf.current_freq;
+-	nss_work->stats_enable = 1;
++	{
++		nss_work_t *work = (nss_work_t *)kmalloc(sizeof(nss_work_t), GFP_KERNEL);
++		if (!work) {
++			nss_info("NSS Freq WQ kmalloc fail");
++			return ret;
++		}
++		INIT_WORK((struct work_struct *)work, nss_hal_wq_function);
++		work->frequency = nss_cmd_buf.current_freq;
++		work->stats_enable = 1;
+ 
+-	/*
+-	 * Ensure we start with a fresh set of samples later
+-	 */
+-	nss_reset_frequency_stats_samples();
++		/*
++		 * Ensure we start with a fresh set of samples later
++		 */
++		nss_reset_frequency_stats_samples();
+ 
+-	queue_work(nss_wq, (struct work_struct *)nss_work);
++		queue_work(nss_wq, (struct work_struct *)work);
++	}
+ 
+ 	return ret;
+ }
+@@ -257,15 +259,17 @@ static int nss_auto_scale_handler(const struct ctl_table *ctl, int write, void _
+ 	nss_runtime_samples.initialized = 0;
+ 	nss_cmd_buf.current_freq = nss_runtime_samples.freq_scale[nss_runtime_samples.freq_scale_index].frequency;
+ 
+-	nss_work = (nss_work_t *)kmalloc(sizeof(nss_work_t), GFP_ATOMIC);
+-	if (!nss_work) {
+-		nss_info("NSS Freq WQ kmalloc fail");
+-		return ret;
++	{
++		nss_work_t *work = (nss_work_t *)kmalloc(sizeof(nss_work_t), GFP_KERNEL);
++		if (!work) {
++			nss_info("NSS Freq WQ kmalloc fail");
++			return ret;
++		}
++		INIT_WORK((struct work_struct *)work, nss_hal_wq_function);
++		work->frequency = nss_cmd_buf.current_freq;
++		work->stats_enable = 1;
++		queue_work(nss_wq, (struct work_struct *)work);
+ 	}
+-	INIT_WORK((struct work_struct *)nss_work, nss_hal_wq_function);
+-	nss_work->frequency = nss_cmd_buf.current_freq;
+-	nss_work->stats_enable = 1;
+-	queue_work(nss_wq, (struct work_struct *)nss_work);
+ 
+ 	nss_cmd_buf.auto_scale = 0;
+ 	nss_runtime_samples.freq_scale_ready = 1;
+@@ -742,7 +746,7 @@ nss_info("Init NSS driver");
+ 	/*
+ 	 * Initial Workqueue
+ 	 */
+-	nss_wq = create_workqueue("nss_freq_queue");
++	nss_wq = alloc_workqueue("nss_freq_queue", WQ_UNBOUND, 0);
+ 
+ 
+ 	/*
+diff --git a/nss_mirror.c b/nss_mirror.c
+index a2e5061..1960d0f 100644
+--- a/nss_mirror.c
++++ b/nss_mirror.c
+@@ -214,8 +214,6 @@ void nss_mirror_unregister_if(uint32_t if_num)
+ 	nss_assert(nss_ctx);
+ 	nss_assert(nss_mirror_verify_if_num(if_num));
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	nss_core_unregister_handler(nss_ctx, if_num);
+ 
+ 	status = nss_core_unregister_msg_handler(nss_ctx, if_num);
+@@ -223,6 +221,8 @@ void nss_mirror_unregister_if(uint32_t if_num)
+ 		nss_warning("%px: Not able to unregister handler for interface %d with NSS core\n", nss_ctx, if_num);
+ 	}
+ 
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
++
+ 	atomic_dec(&nss_mirror_num_instances);
+ 	nss_mirror_stats_reset(if_num);
+ }
+diff --git a/nss_n2h.c b/nss_n2h.c
+index 5631ee9..719b750 100644
+--- a/nss_n2h.c
++++ b/nss_n2h.c
+@@ -292,6 +292,7 @@ static int nss_n2h_get_payload_info(nss_ptr_t core_num, struct nss_n2h_msg *nnm,
+ 	 * Note that semaphore should be already held.
+ 	 */
+ 
++	reinit_completion(&nss_n2h_nepbcfgp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -416,6 +417,7 @@ static int nss_n2h_set_empty_buf_pool(const struct ctl_table *ctl, int write,
+ 
+ 	nnepbcm = &nnm.msg.empty_pool_buf_cfg;
+ 	nnepbcm->pool_size = htonl(*new_val);
++	reinit_completion(&nss_n2h_nepbcfgp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -518,6 +520,7 @@ static int nss_n2h_set_empty_paged_pool_buf(const struct ctl_table *ctl, int wri
+ 
+ 	nneppbcm = &nnm.msg.empty_pool_buf_cfg;
+ 	nneppbcm->pool_size = htonl(*new_val);
++	reinit_completion(&nss_n2h_nepbcfgp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -633,6 +636,7 @@ static int nss_n2h_set_water_mark(const struct ctl_table *ctl, int write,
+ 	wm = &nnm.msg.wm;
+ 	wm->low_water = htonl(*low);
+ 	wm->high_water = htonl(*high);
++	reinit_completion(&nss_n2h_nepbcfgp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -747,6 +751,7 @@ static int nss_n2h_set_paged_water_mark(const struct ctl_table *ctl, int write,
+ 	pwm = &nnm.msg.wm_paged;
+ 	pwm->low_water = htonl(*low);
+ 	pwm->high_water = htonl(*high);
++	reinit_completion(&nss_n2h_nepbcfgp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -850,6 +855,7 @@ static int nss_n2h_cfg_wifi_pool(const struct ctl_table *ctl, int write,
+ 
+ 	wp = &nnm.msg.wp;
+ 	wp->payloads = htonl(*payloads);
++	reinit_completion(&nss_n2h_wp.complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -1120,6 +1126,7 @@ nss_tx_status_t nss_n2h_update_queue_config_sync(struct nss_ctx_instance *nss_ct
+ 
+ 	down(&nss_n2h_q_cfg_pvt.sem);
+ 
++	reinit_completion(&nss_n2h_q_cfg_pvt.complete);
+ 	status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (status != NSS_TX_SUCCESS) {
+@@ -1162,6 +1169,7 @@ static nss_tx_status_t nss_n2h_mitigation_cfg(struct nss_ctx_instance *nss_ctx,
+ 	mitigation_cfg = &nnm.msg.mitigation_cfg;
+ 	mitigation_cfg->enable = enable_mitigation;
+ 
++	reinit_completion(&nss_n2h_mitigationcp[core_num].complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -1246,6 +1254,7 @@ static nss_tx_status_t nss_n2h_buf_pool_cfg(struct nss_ctx_instance *nss_ctx,
+ 		}
+ 
+ 		buf_pool->nss_buf_num_pages = page_count;
++		reinit_completion(&nss_n2h_bufcp[core_num].complete);
+ 		nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 		if (nss_tx_status != NSS_TX_SUCCESS) {
+ 
+@@ -1485,6 +1494,7 @@ static int nss_n2h_set_queue_limit_sync(const struct ctl_table *ctl, int write,
+ 	 */
+ 	down(&nss_n2h_q_lim_pvt.sem);
+ 
++	reinit_completion(&nss_n2h_q_lim_pvt.complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nim);
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: n2h queue limit message send failed\n", nss_ctx);
+@@ -1573,6 +1583,7 @@ static nss_tx_status_t nss_n2h_host_bp_cfg_sync(struct nss_ctx_instance *nss_ctx
+ 
+ 	nnm.msg.host_bp_cfg.enable = enable_bp;
+ 
++	reinit_completion(&nss_n2h_host_bp_cfg_pvt.complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: nss_tx error setting back pressure\n", nss_ctx);
+diff --git a/nss_ppe.c b/nss_ppe.c
+index efe6c9a..7e02221 100644
+--- a/nss_ppe.c
++++ b/nss_ppe.c
+@@ -101,6 +101,7 @@ nss_tx_status_t nss_ppe_tx_msg_sync(struct nss_ctx_instance *nss_ctx, struct nss
+ 	npm->cm.cb = (nss_ptr_t)nss_ppe_callback;
+ 	npm->cm.app_data = (nss_ptr_t)NULL;
+ 
++	reinit_completion(&ppe_pvt.complete);
+ 	status = nss_ppe_tx_msg(nss_ctx, npm);
+ 	if (status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: ppe_tx_msg failed\n", nss_ctx);
+diff --git a/nss_pppoe.c b/nss_pppoe.c
+index 2c7e34d..a6cc236 100644
+--- a/nss_pppoe.c
++++ b/nss_pppoe.c
+@@ -333,12 +333,12 @@ void nss_unregister_pppoe_session_if(uint32_t if_num)
+ 
+ 	nss_pppoe_stats_pppoe_session_deinit(if_num);
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	nss_top_main.pppoe_msg_callback = NULL;
+ 
+ 	nss_core_unregister_handler(nss_ctx, if_num);
+ 
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
++
+ }
+ EXPORT_SYMBOL(nss_unregister_pppoe_session_if);
+ 
+diff --git a/nss_rmnet_rx.c b/nss_rmnet_rx.c
+index 36321fc..1620dea 100644
+--- a/nss_rmnet_rx.c
++++ b/nss_rmnet_rx.c
+@@ -173,6 +173,7 @@ static nss_tx_status_t nss_rmnet_rx_tx_msg_sync(struct nss_rmnet_rx_handle *hand
+ 
+ 	down(&nwip->sem);
+ 
++	reinit_completion(&nwip->complete);
+ 	status = nss_rmnet_rx_tx_msg(nss_ctx, nvim);
+ 	if (status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: nss_rmnet_rx_msg failed\n", nss_ctx);
+diff --git a/nss_rps.c b/nss_rps.c
+index 6bdf47c..451773e 100644
+--- a/nss_rps.c
++++ b/nss_rps.c
+@@ -246,6 +246,7 @@ static nss_tx_status_t nss_rps_cfg(struct nss_ctx_instance *nss_ctx, int enable_
+ 
+ 	nnm.msg.rps_cfg.enable = enable_rps;
+ 
++	reinit_completion(&nss_rps_cfg_pvt.complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+@@ -367,6 +368,7 @@ static nss_tx_status_t nss_rps_pri_map_cfg(struct nss_ctx_instance *nss_ctx, int
+ 		rps_pri_map->pri_map[i] = pri_map[i];
+ 	}
+ 
++	reinit_completion(&nss_rps_cfg_pvt.complete);
+ 	nss_tx_status = nss_n2h_tx_msg(nss_ctx, &nnm);
+ 
+ 	if (nss_tx_status != NSS_TX_SUCCESS) {
+diff --git a/nss_tx_msg_sync.c b/nss_tx_msg_sync.c
+index 9eb0c70..78a148f 100644
+--- a/nss_tx_msg_sync.c
++++ b/nss_tx_msg_sync.c
+@@ -19,8 +19,18 @@
+  *	NSS Tx msg sync core APIs
+  */
+ 
++#include <linux/completion.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
+ #include "nss_tx_rx_common.h"
+ 
++static DEFINE_MUTEX(nss_tx_msg_sync_mutex);
++static DEFINE_SPINLOCK(nss_tx_msg_sync_lock);
++static struct nss_tx_msg_sync_cmn_data nss_tx_msg_sync_pvt = {
++	.complete = COMPLETION_INITIALIZER(nss_tx_msg_sync_pvt.complete),
++};
++static uintptr_t nss_tx_msg_sync_seq;
++
+ /*
+  * nss_tx_msg_sync_callback()
+  *	Internal callback used to handle the message response.
+@@ -28,21 +38,26 @@
+ static void nss_tx_msg_sync_callback(void *app_data, struct nss_cmn_msg *ncm)
+ {
+ 	uint32_t resp_offset;
++	struct nss_cmn_msg *original_msg;
++
++	spin_lock_bh(&nss_tx_msg_sync_lock);
++	if ((uintptr_t)app_data != nss_tx_msg_sync_seq || !nss_tx_msg_sync_pvt.original_msg) {
++		spin_unlock_bh(&nss_tx_msg_sync_lock);
++		return;
++	}
+ 
+ 	/*
+-	 * Per-message sync data was used as app_data.
+-	 * Retrieve the address of the original message from it.
++	 * Retrieve the address of the original message from module-static sync data.
+ 	 */
+-	struct nss_tx_msg_sync_cmn_data *sync_data = (struct nss_tx_msg_sync_cmn_data *)app_data;
+-	struct nss_cmn_msg *original_msg = (struct nss_cmn_msg *)sync_data->original_msg;
++	original_msg = (struct nss_cmn_msg *)nss_tx_msg_sync_pvt.original_msg;
+ 
+ 	/*
+ 	 * Set TX status. And Copy back ncm->error and ncm->response if it is NACK.
+ 	 */
+-	sync_data->status = NSS_TX_SUCCESS;
++	nss_tx_msg_sync_pvt.status = NSS_TX_SUCCESS;
+ 	if (ncm->response != NSS_CMN_RESPONSE_ACK) {
+ 		nss_warning("Tx msg sync error response %d\n", ncm->response);
+-		sync_data->status = NSS_TX_FAILURE_SYNC_FW_ERR;
++		nss_tx_msg_sync_pvt.status = NSS_TX_FAILURE_SYNC_FW_ERR;
+ 		original_msg->error = ncm->error;
+ 		original_msg->response = ncm->response;
+ 	}
+@@ -55,17 +70,20 @@ static void nss_tx_msg_sync_callback(void *app_data, struct nss_cmn_msg *ncm)
+ 	 * the return message. So the caller can use response in their context
+ 	 * once wake up instead of calling a passed-in user callback here.
+ 	 */
+-	resp_offset = sync_data->resp_offset + sizeof(struct nss_cmn_msg);
++	resp_offset = nss_tx_msg_sync_pvt.resp_offset + sizeof(struct nss_cmn_msg);
+ 
+-	if (sync_data->copy_len > 0)
++	if (nss_tx_msg_sync_pvt.copy_len > 0)
+ 		memcpy((uint8_t *)((nss_ptr_t)original_msg + resp_offset),
+ 			(uint8_t *)((nss_ptr_t)ncm + resp_offset),
+-			sync_data->copy_len);
++			nss_tx_msg_sync_pvt.copy_len);
++
++	nss_tx_msg_sync_pvt.original_msg = NULL;
+ 
+ 	/*
+ 	 * Wake up the caller
+ 	 */
+-	complete(&sync_data->complete);
++	complete(&nss_tx_msg_sync_pvt.complete);
++	spin_unlock_bh(&nss_tx_msg_sync_lock);
+ }
+ 
+ /*
+@@ -76,21 +94,37 @@ static nss_tx_status_t nss_tx_msg_sync_internal(struct nss_ctx_instance *nss_ctx
+ 						nss_tx_msg_sync_subsys_async_t tx_msg_async,
+ 						nss_tx_msg_sync_subsys_async_with_size_t tx_msg_async_with_size,
+ 						uint32_t msg_buf_size,
+-						struct nss_tx_msg_sync_cmn_data *sync_data,
+ 						struct nss_cmn_msg *ncm,
++						uint32_t resp_offset,
++						uint32_t copy_len,
+ 						uint32_t timeout)
+ {
+ 	nss_tx_status_t status;
++	uintptr_t seq;
+ 	int ret;
+ 
++	BUG_ON(!tx_msg_async && !tx_msg_async_with_size);
++
++	mutex_lock(&nss_tx_msg_sync_mutex);
++
++	spin_lock_bh(&nss_tx_msg_sync_lock);
++	seq = ++nss_tx_msg_sync_seq;
++	if (!seq) {
++		seq = ++nss_tx_msg_sync_seq;
++	}
++	reinit_completion(&nss_tx_msg_sync_pvt.complete);
++	nss_tx_msg_sync_pvt.status = NSS_TX_FAILURE;
++	nss_tx_msg_sync_pvt.original_msg = (void *)ncm;
++	nss_tx_msg_sync_pvt.resp_offset = resp_offset;
++	nss_tx_msg_sync_pvt.copy_len = copy_len;
++	spin_unlock_bh(&nss_tx_msg_sync_lock);
++
+ 	/*
+-	 * Per-msg sync data is used as app_data.
++	 * Sequence number is used as app_data.
+ 	 * A generic callback is used to handle the return message.
+ 	 */
+ 	ncm->cb = (nss_ptr_t)nss_tx_msg_sync_callback;
+-	ncm->app_data = (nss_ptr_t)sync_data;
+-
+-	BUG_ON(!tx_msg_async && !tx_msg_async_with_size);
++	ncm->app_data = (nss_ptr_t)seq;
+ 
+ 	/*
+ 	 * Per-subsystem asynchronous call to send down the message.
+@@ -102,22 +136,34 @@ static nss_tx_status_t nss_tx_msg_sync_internal(struct nss_ctx_instance *nss_ctx
+ 
+ 	if (status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: Tx msg async failed\n", nss_ctx);
++		spin_lock_bh(&nss_tx_msg_sync_lock);
++		nss_tx_msg_sync_pvt.original_msg = NULL;
++		spin_unlock_bh(&nss_tx_msg_sync_lock);
++		mutex_unlock(&nss_tx_msg_sync_mutex);
+ 		return status;
+ 	}
+ 
+ 	/*
+ 	 * Sleep. Wake up either by notification or timeout.
+ 	 */
+-	ret = wait_for_completion_timeout(&sync_data->complete, msecs_to_jiffies(timeout));
++	ret = wait_for_completion_timeout(&nss_tx_msg_sync_pvt.complete, msecs_to_jiffies(timeout));
+ 	if (!ret) {
+ 		nss_warning("%px: Tx msg sync timeout\n", nss_ctx);
++		spin_lock_bh(&nss_tx_msg_sync_lock);
++		nss_tx_msg_sync_pvt.original_msg = NULL;
++		spin_unlock_bh(&nss_tx_msg_sync_lock);
++		mutex_unlock(&nss_tx_msg_sync_mutex);
+ 		return NSS_TX_FAILURE_SYNC_TIMEOUT;
+ 	}
+ 
+ 	/*
+ 	 * Wake up. Message response has been received within timeout.
+ 	 */
+-	return sync_data->status;
++	spin_lock_bh(&nss_tx_msg_sync_lock);
++	status = nss_tx_msg_sync_pvt.status;
++	spin_unlock_bh(&nss_tx_msg_sync_lock);
++	mutex_unlock(&nss_tx_msg_sync_mutex);
++	return status;
+ }
+ 
+ /*
+@@ -136,8 +182,6 @@ nss_tx_status_t nss_tx_msg_sync(struct nss_ctx_instance *nss_ctx,
+ 				uint32_t timeout, struct nss_cmn_msg *ncm,
+ 				uint32_t resp_offset, uint32_t copy_len)
+ {
+-	struct nss_tx_msg_sync_cmn_data sync_data;
+-
+ 	NSS_VERIFY_CTX_MAGIC(nss_ctx);
+ 
+ 	/*
+@@ -148,16 +192,8 @@ nss_tx_status_t nss_tx_msg_sync(struct nss_ctx_instance *nss_ctx,
+ 		return NSS_TX_FAILURE_SYNC_BAD_PARAM;
+ 	}
+ 
+-	/*
+-	 * Initialize the per-message sync data.
+-	 */
+-	init_completion(&sync_data.complete);
+-	sync_data.status = NSS_TX_FAILURE;
+-	sync_data.original_msg = (void *)ncm;
+-	sync_data.resp_offset = resp_offset;
+-	sync_data.copy_len = copy_len;
+-
+-	return nss_tx_msg_sync_internal(nss_ctx, tx_msg_async, NULL, 0, &sync_data, ncm, timeout);
++	return nss_tx_msg_sync_internal(nss_ctx, tx_msg_async, NULL, 0,
++					ncm, resp_offset, copy_len, timeout);
+ }
+ EXPORT_SYMBOL(nss_tx_msg_sync);
+ 
+@@ -170,8 +206,6 @@ nss_tx_status_t nss_tx_msg_sync_with_size(struct nss_ctx_instance *nss_ctx,
+ 				uint32_t msg_buf_size, uint32_t timeout,
+ 				struct nss_cmn_msg *ncm, uint32_t resp_offset, uint32_t copy_len)
+ {
+-	struct nss_tx_msg_sync_cmn_data sync_data;
+-
+ 	NSS_VERIFY_CTX_MAGIC(nss_ctx);
+ 
+ 	/*
+@@ -182,16 +216,7 @@ nss_tx_status_t nss_tx_msg_sync_with_size(struct nss_ctx_instance *nss_ctx,
+ 		return NSS_TX_FAILURE_SYNC_BAD_PARAM;
+ 	}
+ 
+-	/*
+-	 * Initialize the per-message sync data.
+-	 */
+-	init_completion(&sync_data.complete);
+-	sync_data.status = NSS_TX_FAILURE;
+-	sync_data.original_msg = (void *)ncm;
+-	sync_data.resp_offset = resp_offset;
+-	sync_data.copy_len = copy_len;
+-
+ 	return nss_tx_msg_sync_internal(nss_ctx, NULL, tx_msg_async_with_size,
+-					msg_buf_size, &sync_data, ncm, timeout);
++					msg_buf_size, ncm, resp_offset, copy_len, timeout);
+ }
+ EXPORT_SYMBOL(nss_tx_msg_sync_with_size);
+diff --git a/nss_virt_if.c b/nss_virt_if.c
+index ea40cd0..9fe493e 100644
+--- a/nss_virt_if.c
++++ b/nss_virt_if.c
+@@ -173,6 +173,7 @@ static nss_tx_status_t nss_virt_if_tx_msg_sync(struct nss_virt_if_handle *handle
+ 
+ 	down(&nwip->sem);
+ 
++	reinit_completion(&nwip->complete);
+ 	status = nss_virt_if_tx_msg(nss_ctx, nvim);
+ 	if (status != NSS_TX_SUCCESS) {
+ 		nss_warning("%px: nss_virt_if_msg failed\n", nss_ctx);
+diff --git a/nss_vlan.c b/nss_vlan.c
+index 23b5c0b..72b2e50 100644
+--- a/nss_vlan.c
++++ b/nss_vlan.c
+@@ -388,9 +388,9 @@ void nss_unregister_vlan_if(uint32_t if_num)
+ 
+ 	nss_assert(nss_vlan_verify_if_num(if_num));
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	nss_core_unregister_handler(nss_ctx, if_num);
++
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+ }
+ EXPORT_SYMBOL(nss_unregister_vlan_if);
+ 
+diff --git a/nss_wifi_vdev.c b/nss_wifi_vdev.c
+index 54e24bb..433f4a9 100644
+--- a/nss_wifi_vdev.c
++++ b/nss_wifi_vdev.c
+@@ -374,8 +374,6 @@ void nss_unregister_wifi_vdev_if(uint32_t if_num)
+ 	nss_assert(nss_ctx);
+ 	nss_assert((if_num >= NSS_DYNAMIC_IF_START) && (if_num < (NSS_DYNAMIC_IF_START + NSS_MAX_DYNAMIC_INTERFACES)));
+ 
+-	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+-
+ 	status = nss_core_unregister_msg_handler(nss_ctx, if_num);
+ 	if (status != NSS_CORE_STATUS_SUCCESS) {
+ 		nss_warning("%px: unable to unregister event handler for interface(%u)", nss_ctx, if_num);
+@@ -383,5 +381,7 @@ void nss_unregister_wifi_vdev_if(uint32_t if_num)
+ 	}
+ 
+ 	nss_core_unregister_handler(nss_ctx, if_num);
++
++	nss_core_unregister_subsys_dp(nss_ctx, if_num);
+ }
+ EXPORT_SYMBOL(nss_unregister_wifi_vdev_if);

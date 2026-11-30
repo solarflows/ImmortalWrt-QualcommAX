@@ -1,0 +1,10 @@
+#!/bin/sh
+# Register /etc/collectd.d/*.conf Include for luci_statistics without touching user DataDir
+if uci -q get luci_statistics.collectd >/dev/null 2>&1; then
+	cur_inc=$(uci -q get luci_statistics.collectd.Include)
+	if [ -z "$cur_inc" ]; then
+		uci set luci_statistics.collectd.Include='/etc/collectd.d/*.conf'
+		uci commit luci_statistics
+	fi
+fi
+exit 0

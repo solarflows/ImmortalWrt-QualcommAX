@@ -16,8 +16,22 @@ define Package/luci-app-nss-dashboard
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Standalone LuCI dashboard for Qualcomm NSS Acceleration
-  DEPENDS:=@(TARGET_qualcommax) +luci-base +kmod-qca-nss-drv +kmod-qca-nss-ecm
+  DEPENDS:=@(TARGET_qualcommax) +luci-base +kmod-qca-nss-drv +kmod-qca-nss-ecm \
+	+NSS_DASHBOARD_COLLECTD:collectd-mod-lua +NSS_DASHBOARD_COLLECTD:luci-app-statistics
   PKGARCH:=all
+endef
+
+define Package/luci-app-nss-dashboard/config
+	if PACKAGE_luci-app-nss-dashboard
+		config NSS_DASHBOARD_COLLECTD
+			bool "Include collectd-mod-lua & LuCI Statistics NSS graphs"
+			default n
+			help
+			  Installs the zero-fork collectd Lua collector (nss.lua) and
+			  LuCI Statistics multi-subpage graph definitions (nss.js) for
+			  long-term RRD tracking of NPU, PBUF, PPE/ECM flows, wifili
+			  wireless offload, and PPE-NSS port offload.
+	endif
 endef
 
 define Package/luci-app-nss-dashboard/description
@@ -38,6 +52,10 @@ define Package/luci-app-nss-dashboard/install
 	chmod 0755 $(1)/usr/libexec/rpcd/luci.nss_dashboard
 	chmod 0755 $(1)/usr/libexec/rpcd/nss_dashboard.common.sh
 	chmod 0755 $(1)/etc/uci-defaults/98-nss-dashboard-profile
+ifeq ($(CONFIG_NSS_DASHBOARD_COLLECTD),y)
+	$(CP) ./extras/collectd/* $(1)/
+	chmod 0755 $(1)/etc/uci-defaults/99-nss-dashboard-collectd
+endif
 endef
 
 $(eval $(call BuildPackage,luci-app-nss-dashboard))

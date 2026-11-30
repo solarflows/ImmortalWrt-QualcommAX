@@ -592,9 +592,21 @@ function attachDualScroll(sectionEl, wrapId) {
 	return { proxy: proxy, sync: syncSizes };
 }
 
+var TREND_H = 124;
+
+function smoothSeries(arr) {
+	if (!Array.isArray(arr) || arr.length < 3) return arr ? arr.slice() : [];
+	return arr.map(function(v, i) {
+		var cur = Number(v || 0);
+		if (i === 0) return (cur * 2 + Number(arr[1] || 0)) / 3;
+		if (i === arr.length - 1) return (Number(arr[i - 1] || 0) + cur * 2) / 3;
+		return Number(arr[i - 1] || 0) * 0.25 + cur * 0.5 + Number(arr[i + 1] || 0) * 0.25;
+	});
+}
+
 function buildMultiSvgTrend(seriesList) {
 	var ns = 'http://www.w3.org/2000/svg';
-	var w = 840, h = 96;
+	var w = 520, h = TREND_H;
 	var padTop = 5, padBot = 5;
 	var plotH = h - padTop - padBot;
 	var svg = document.createElementNS(ns, 'svg');
@@ -673,28 +685,15 @@ function renderStatusCard(d, p) {
 
 	pushTrendSample(rateMbps, c0, cpu.total, defPct);
 
-	var rawMinBw = Infinity, rawMaxBw = -Infinity;
-	for (var bi = 0; bi < histBw.length; bi++) {
-		var bv = Number(histBw[bi] || 0);
-		if (bv < rawMinBw) rawMinBw = bv;
+	var smoothedBw = smoothSeries(histBw);
+	var rawMaxBw = 0;
+	for (var bi = 0; bi < smoothedBw.length; bi++) {
+		var bv = Number(smoothedBw[bi] || 0);
 		if (bv > rawMaxBw) rawMaxBw = bv;
 	}
-	if (!isFinite(rawMinBw)) { rawMinBw = 0; rawMaxBw = 0; }
-	var bwMin, bwMax;
-	if (rawMaxBw <= rawMinBw) {
-		if (rawMaxBw <= 0) {
-			bwMin = 0;
-			bwMax = 0.1; /* 100K 默认小量程 */
-		} else {
-			bwMin = Math.max(0, rawMinBw * 0.8);
-			bwMax = rawMaxBw * 1.2;
-		}
-	} else {
-		var bwSpan = rawMaxBw - rawMinBw;
-		bwMin = Math.max(0, rawMinBw - bwSpan * 0.15);
-		bwMax = rawMaxBw + bwSpan * 0.15;
-		if (bwMin < rawMaxBw * 0.05) bwMin = 0;
-	}
+	var bwMin = 0;
+	var bwMax = (rawMaxBw > 0) ? (rawMaxBw * 1.15) : 0.1;
+
 	function fmtBwTick(mbps) {
 		if (mbps <= 0) return '0';
 		if (mbps >= 1000) return (mbps / 1000).toFixed(2).replace(/\.?0+$/, '') + 'G';
@@ -711,164 +710,146 @@ function renderStatusCard(d, p) {
 		]);
 	}
 
-	var yIndexLeft = E('div', { 'class': 'nss-trend-yindex is-left' }, [
-		E('span', {}, [ '100%' ]),
-		E('span', {}, [ '75%' ]),
-		E('span', {}, [ '50%' ]),
-		E('span', {}, [ '25%' ]),
-		E('span', {}, [ '0%' ])
-	]);
+	function buildTrendPanel(cfg) {
+		var yTicks = cfg.ticks.map(function(t) { return E('span', {}, [ t ]); });
+		var yAxis = E('div', { 'class': 'nss-trend-yindex is-left' }, yTicks);
+		var crosshair = E('div', { 'class': 'nss-trend-crosshair', 'style': 'display:none;' });
+		var tipBox = E('div', { 'class': 'nss-trend-tooltip', 'style': 'display:none;' });
+		var markers = cfg.series.map(function(s) {
+			return E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:' + s.stroke + ';' });
+		});
 
-	var bwRange = bwMax - bwMin;
-	var yIndexRight = E('div', { 'class': 'nss-trend-yindex is-right' }, [
-		E('span', {}, [ fmtBwTick(bwMax) ]),
-		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.75) ]),
-		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.5) ]),
-		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.25) ]),
-		E('span', {}, [ fmtBwTick(bwMin) ])
-	]);
+		var children = [ buildMultiSvgTrend(cfg.series), crosshair ].concat(markers).concat([ tipBox ]);
+		var wrap = E('div', { 'class': 'nss-trend-wrap' }, children);
 
-	var crosshair = E('div', { 'class': 'nss-trend-crosshair', 'style': 'display:none;' });
-	var mBw = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--primary-color-high, #1976d2);' });
-	var mNpu = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--success-color-high, #00ac59);' });
-	var mCpu = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--warn-color-high, #efbd0b);' });
-	var mPbuf = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--error-color-high, #f62b12);' });
-	var tipBox = E('div', { 'class': 'nss-trend-tooltip', 'style': 'display:none;' });
+		function updateAt(ratio) {
+			var len = cfg.len;
+			if (len < 1) return;
+			var clamped = Math.max(0, Math.min(1, ratio));
+			var idx = (len === 1) ? 0 : Math.round(clamped * (len - 1));
+			var xPct = (len === 1) ? 0 : (idx / (len - 1)) * 100;
+			var xStr = xPct.toFixed(2) + '%';
 
-	var trendWrap = E('div', { 'class': 'nss-trend-wrap' }, [
-		buildMultiSvgTrend([
+			crosshair.style.display = '';
+			crosshair.style.left = xStr;
+
+			tipBox.textContent = '';
+			tipBox.appendChild(E('div', { 'class': 'nss-tip-ts' }, [ histTs[idx] || ('#' + (idx + 1)) ]));
+
+			cfg.series.forEach(function(s, si) {
+				var val = Number((s.data && s.data[idx]) || 0);
+				var lo = (s.minVal != null) ? s.minVal : 0;
+				var hi = (s.maxVal != null) ? s.maxVal : 100;
+				var norm = Math.max(0, Math.min(1, (val - lo) / Math.max(1e-6, hi - lo)));
+				var yPx = (TREND_H - 5 - norm * (TREND_H - 10));
+				markers[si].style.display = '';
+				markers[si].style.left = xStr;
+				markers[si].style.top = yPx.toFixed(1) + 'px';
+
+				tipBox.appendChild(E('div', { 'class': 'nss-tip-row' }, [
+					E('span', { 'class': 'nss-trend-dot', 'style': 'background:' + s.stroke + ';' }),
+					E('span', {}, [ s.label ]),
+					E('strong', {}, [ s.fmt(val, idx) ])
+				]));
+			});
+
+			tipBox.style.display = '';
+			if (xPct > 55) {
+				tipBox.style.left = 'auto';
+				tipBox.style.right = (100 - xPct + 1.5).toFixed(2) + '%';
+			} else {
+				tipBox.style.right = 'auto';
+				tipBox.style.left = (xPct + 1.5).toFixed(2) + '%';
+			}
+		}
+
+		wrap.addEventListener('mousemove', function(ev) {
+			var rect = wrap.getBoundingClientRect();
+			if (rect.width <= 0) return;
+			trendHoverRatio = (ev.clientX - rect.left) / rect.width;
+			updateAt(trendHoverRatio);
+		}, { passive: true });
+
+		wrap.addEventListener('mouseleave', function() {
+			trendHoverRatio = null;
+			crosshair.style.display = 'none';
+			markers.forEach(function(m) { m.style.display = 'none'; });
+			tipBox.style.display = 'none';
+		}, { passive: true });
+
+		if (trendHoverRatio !== null) updateAt(trendHoverRatio);
+
+		return E('div', { 'class': 'nss-noc-section' }, [
+			E('div', { 'class': 'nss-noc-head', 'title': cfg.hint }, [
+				E('span', {}, [ cfg.title ]),
+				E('div', { 'class': 'nss-trend-legend' }, cfg.legends)
+			]),
+			E('div', { 'class': 'nss-noc-body' }, [
+				E('div', { 'class': 'nss-trend-grid is-single-axis' }, [ yAxis, wrap ])
+			])
+		]);
+	}
+
+	var bwTrendCard = buildTrendPanel({
+		title: _('实时吞吐趋势'),
+		hint: _('Y 轴从 0 起步并自适应峰值，曲线已做平滑去抖 (移动鼠标查看详情)'),
+		len: smoothedBw.length,
+		ticks: [ fmtBwTick(bwMax), fmtBwTick(bwMax * 0.75), fmtBwTick(bwMax * 0.5), fmtBwTick(bwMax * 0.25), '0' ],
+		legends: [ legendItem('var(--primary-color-high, #1976d2)', _('吞吐'), fmtRate(activeRateBps)) ],
+		series: [
 			{
-				data: histBw,
+				label: _('吞吐'),
+				data: smoothedBw,
 				minVal: bwMin,
 				maxVal: bwMax,
 				stroke: 'var(--primary-color-high, #1976d2)',
 				fill: 'color-mix(in srgb, var(--primary-color-high, #1976d2) 14%, transparent)',
-				width: '2'
-			},
+				width: '2',
+				fmt: function(val) { return fmtRate(val * 1e6); }
+			}
+		]
+	});
+
+	var loadTrendCard = buildTrendPanel({
+		title: _('算力与缓冲负载趋势'),
+		hint: _('Y 轴固定 0–100% (NPU0 / Host CPU / PBUF 常规)，移动鼠标查看各时刻详情'),
+		len: histNpu.length,
+		ticks: [ '100%', '75%', '50%', '25%', '0%' ],
+		legends: [
+			legendItem('var(--success-color-high, #00ac59)', 'NPU0', c0 + '%'),
+			legendItem('var(--warn-color-high, #efbd0b)', 'CPU', cpu.total.toFixed(1) + '%'),
+			legendItem('var(--error-color-high, #f62b12)', 'PBUF', defPct.toFixed(1) + '%')
+		],
+		series: [
 			{
+				label: 'NPU0',
 				data: histNpu,
 				maxVal: 100,
 				stroke: 'var(--success-color-high, #00ac59)',
-				width: '1.8'
+				width: '1.8',
+				fmt: function(val) { return val.toFixed(0) + '%'; }
 			},
 			{
+				label: 'CPU',
 				data: histCpu,
 				maxVal: 100,
 				stroke: 'var(--warn-color-high, #efbd0b)',
-				width: '1.6'
+				width: '1.6',
+				fmt: function(val) { return val.toFixed(1) + '%'; }
 			},
 			{
+				label: 'PBUF',
 				data: histPbuf,
 				maxVal: 100,
 				stroke: 'var(--error-color-high, #f62b12)',
 				width: '1.6',
-				dash: '4,2'
+				dash: '4,2',
+				fmt: function(val) { return val.toFixed(1) + '%'; }
 			}
-		]),
-		crosshair,
-		mBw, mNpu, mCpu, mPbuf,
-		tipBox
-	]);
+		]
+	});
 
-	function updateCrosshairAt(ratio) {
-		var len = histBw.length;
-		if (len < 1) return;
-		var clampedRatio = Math.max(0, Math.min(1, ratio));
-		var idx = (len === 1) ? 0 : Math.round(clampedRatio * (len - 1));
-		var xPct = (len === 1) ? 0 : (idx / (len - 1)) * 100;
-		var xStr = xPct.toFixed(2) + '%';
-
-		crosshair.style.display = '';
-		crosshair.style.left = xStr;
-
-		function placeMarker(el, val, minVal, maxVal) {
-			var lo = (minVal != null) ? minVal : 0;
-			var hi = (maxVal != null) ? maxVal : 100;
-			var norm = Math.max(0, Math.min(1, (Number(val || 0) - lo) / Math.max(1e-6, hi - lo)));
-			var yPx = (96 - 5 - norm * (96 - 10));
-			el.style.display = '';
-			el.style.left = xStr;
-			el.style.top = yPx.toFixed(1) + 'px';
-		}
-
-		var bwVal = histBw[idx] || 0;
-		var npuVal = histNpu[idx] || 0;
-		var cpuVal = histCpu[idx] || 0;
-		var pbufVal = histPbuf[idx] || 0;
-		var tsVal = histTs[idx] || '';
-
-		placeMarker(mBw, bwVal, bwMin, bwMax);
-		placeMarker(mNpu, npuVal, 0, 100);
-		placeMarker(mCpu, cpuVal, 0, 100);
-		placeMarker(mPbuf, pbufVal, 0, 100);
-
-		tipBox.textContent = '';
-		tipBox.appendChild(E('div', { 'class': 'nss-tip-ts' }, [ tsVal || ('#' + (idx + 1)) ]));
-		[
-			{ c: 'var(--primary-color-high, #1976d2)', k: _('吞吐'), v: fmtRate(bwVal * 1e6) },
-			{ c: 'var(--success-color-high, #00ac59)', k: 'NPU0', v: npuVal.toFixed(0) + '%' },
-			{ c: 'var(--warn-color-high, #efbd0b)',    k: 'CPU',  v: cpuVal.toFixed(1) + '%' },
-			{ c: 'var(--error-color-high, #f62b12)',   k: 'PBUF', v: pbufVal.toFixed(1) + '%' }
-		].forEach(function(row) {
-			tipBox.appendChild(E('div', { 'class': 'nss-tip-row' }, [
-				E('span', { 'class': 'nss-trend-dot', 'style': 'background:' + row.c + ';' }),
-				E('span', {}, [ row.k ]),
-				E('strong', {}, [ row.v ])
-			]));
-		});
-
-		tipBox.style.display = '';
-		if (xPct > 55) {
-			tipBox.style.left = 'auto';
-			tipBox.style.right = (100 - xPct + 1.5).toFixed(2) + '%';
-		} else {
-			tipBox.style.right = 'auto';
-			tipBox.style.left = (xPct + 1.5).toFixed(2) + '%';
-		}
-	}
-
-	trendWrap.addEventListener('mousemove', function(ev) {
-		var rect = trendWrap.getBoundingClientRect();
-		if (rect.width <= 0) return;
-		trendHoverRatio = (ev.clientX - rect.left) / rect.width;
-		updateCrosshairAt(trendHoverRatio);
-	}, { passive: true });
-
-	trendWrap.addEventListener('mouseleave', function() {
-		trendHoverRatio = null;
-		crosshair.style.display = 'none';
-		mBw.style.display = 'none';
-		mNpu.style.display = 'none';
-		mCpu.style.display = 'none';
-		mPbuf.style.display = 'none';
-		tipBox.style.display = 'none';
-	}, { passive: true });
-
-	if (trendHoverRatio !== null) {
-		updateCrosshairAt(trendHoverRatio);
-	}
-
-	var trends = E('div', { 'class': 'nss-noc-section' }, [
-		E('div', {
-			'class': 'nss-noc-head',
-			'title': _('左轴 0–100% (NPU0 / Host CPU / PBUF 常规)，右轴自适应吞吐量程 (Mbps)，移动鼠标查看各时刻详情')
-		}, [
-			E('span', {}, [ _('实时多维遥测趋势') ]),
-			E('div', { 'class': 'nss-trend-legend' }, [
-				legendItem('var(--primary-color-high, #1976d2)', _('吞吐'), fmtRate(activeRateBps)),
-				legendItem('var(--success-color-high, #00ac59)', 'NPU0', c0 + '%'),
-				legendItem('var(--warn-color-high, #efbd0b)', 'CPU', cpu.total.toFixed(1) + '%'),
-				legendItem('var(--error-color-high, #f62b12)', 'PBUF', defPct.toFixed(1) + '%')
-			])
-		]),
-		E('div', { 'class': 'nss-noc-body' }, [
-			E('div', { 'class': 'nss-trend-grid' }, [
-				yIndexLeft,
-				trendWrap,
-				yIndexRight
-			])
-		])
-	]);
+	var trends = E('div', { 'class': 'nss-trend-split' }, [ bwTrendCard, loadTrendCard ]);
 
 	// 1. 处理器与微码 (3列等宽 KV)
 	var hwSpecNode = chips.kvGrid([

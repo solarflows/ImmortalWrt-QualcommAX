@@ -2,7 +2,7 @@
 'require baseclass';
 
 return baseclass.extend({
-	CSS_VERSION: '261130e',
+	CSS_VERSION: '261130f',
 
 	cssTextCache: null,
 

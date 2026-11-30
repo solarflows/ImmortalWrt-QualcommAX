@@ -767,7 +767,21 @@
 	overflow: visible;
 }
 .nss-dashboard-spa .nss-svg-trend.is-multi {
-	height: 96px;
+	height: 124px;
+}
+.nss-dashboard-spa .nss-trend-split {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px;
+	margin-bottom: 12px;
+}
+.nss-dashboard-spa .nss-trend-split .nss-noc-section {
+	margin-bottom: 0;
+}
+@media screen and (max-width: 780px) {
+	.nss-dashboard-spa .nss-trend-split {
+		grid-template-columns: minmax(0, 1fr);
+	}
 }
 .nss-dashboard-spa .nss-trend-grid {
 	display: grid;
@@ -776,11 +790,14 @@
 	align-items: stretch;
 	width: 100%;
 }
+.nss-dashboard-spa .nss-trend-grid.is-single-axis {
+	grid-template-columns: 38px minmax(0, 1fr);
+}
 .nss-dashboard-spa .nss-trend-yindex {
 	display: flex;
 	flex-direction: column;
 	justify-content: space-between;
-	height: 96px;
+	height: 124px;
 	padding: 2px 0;
 	box-sizing: border-box;
 	font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);

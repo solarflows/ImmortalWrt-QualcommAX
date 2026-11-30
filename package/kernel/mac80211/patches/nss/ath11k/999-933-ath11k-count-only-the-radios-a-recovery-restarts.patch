@@ -91,7 +91,7 @@ index 48f14dd..e978200 100644
  
  	for (i = 0; i < ab->num_radios; i++) {
  		pdev = &ab->pdevs[i];
-@@ -2617,6 +2649,16 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
+@@ -2617,6 +2649,15 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
  
  		mutex_unlock(&ar->conf_mutex);
  	}
@@ -101,7 +101,6 @@ index 48f14dd..e978200 100644
 +	 * ATH11K_RECOVER_START_TIMEOUT_HZ on the way.
 +	 */
 +	if (!expected && ab->is_reset) {
-+		complete(&ab->recovery_start);
 +		ath11k_core_reset_finish(ab);
 +	}
 +
@@ -112,17 +111,15 @@ diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/a
 index 6713889..d1e5a54 100644
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
-@@ -1120,6 +1120,10 @@ struct ath11k_base {
+@@ -1120,4 +1120,8 @@ struct ath11k_base {
  	atomic_t reset_count;
  	atomic_t recovery_count;
- 	atomic_t recovery_start_count;
 +	/* number of radios this recovery actually restarted, and so the
-+	 * number that will report back through the two counters above
++	 * number that will report back through the counter above
 +	 */
 +	atomic_t recovery_expected;
  	bool is_reset;
  	struct completion reset_complete;
- 	struct completion reconfigure_complete;
 @@ -1393,6 +1397,7 @@ int ath11k_core_resume(struct ath11k_base *ab);
  int ath11k_core_suspend(struct ath11k_base *ab);
  int ath11k_core_suspend_late(struct ath11k_base *ab);
@@ -135,15 +132,6 @@ diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/at
 index b81876b..64bc08a 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -7004,7 +7004,7 @@ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
- 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
- 	ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery start count %d\n", recovery_start_count);
- 
--	if (recovery_start_count == ab->num_radios) {
-+	if (recovery_start_count == atomic_read(&ab->recovery_expected)) {
- 		complete(&ab->recovery_start);
- 		ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery started success\n");
- 	}
 @@ -9818,13 +9818,13 @@ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
  			ath11k_dbg(ab, ATH11K_DBG_BOOT,
  				   "recovery count %d\n", recovery_count);

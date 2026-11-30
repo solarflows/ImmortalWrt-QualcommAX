@@ -1,7 +1,7 @@
 SUBTARGET:=ipq807x
 BOARDNAME:=Qualcomm Atheros IPQ807x
 DEFAULT_PACKAGES += \
-	ath11k-firmware-ipq8074 cpufreq \
+	ath11k-firmware-ipq8074-hk212 cpufreq \
 	kmod-qca-nss-drv kmod-qca-ppe-nss kmod-qca-nss-ecm \
 	kmod-qca-nss-drv-pppoe kmod-qca-nss-drv-bridge-mgr kmod-qca-nss-drv-vlan-mgr \
 	kmod-qca-nss-drv-qdisc kmod-qca-nss-drv-igs \

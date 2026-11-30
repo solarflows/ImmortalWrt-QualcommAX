@@ -15,10 +15,10 @@ Subject: [PATCH] qca-nss-drv: harden sync RPCs, handler barriers and workqueues
 Signed-off-by: Husky <hyiy666@gmail.com>
 ---
 diff --git a/nss_bridge.c b/nss_bridge.c
-index 9f5a695..7edb954 100644
+index 379a307..6ccac3d 100644
 --- a/nss_bridge.c
 +++ b/nss_bridge.c
-@@ -449,11 +449,11 @@ void nss_bridge_unregister(uint32_t if_num)
+@@ -448,11 +448,11 @@ void nss_bridge_unregister(uint32_t if_num)
  
  	nss_assert(nss_bridge_verify_if_num(if_num));
  
@@ -33,7 +33,7 @@ index 9f5a695..7edb954 100644
  EXPORT_SYMBOL(nss_bridge_unregister);
  
 diff --git a/nss_core.c b/nss_core.c
-index 8b5d555..50626a2 100644
+index d2bc2d6..991de55 100644
 --- a/nss_core.c
 +++ b/nss_core.c
 @@ -216,12 +216,12 @@ uint32_t nss_core_register_msg_handler(struct nss_ctx_instance *nss_ctx, uint32_
@@ -169,10 +169,10 @@ index 057d0e7..c564c8b 100644
  }
  EXPORT_SYMBOL(nss_igs_unregister_if);
 diff --git a/nss_init.c b/nss_init.c
-index 5b83d13..7274842 100644
+index 4969b1b..2495168 100644
 --- a/nss_init.c
 +++ b/nss_init.c
-@@ -211,21 +211,23 @@ static int nss_current_freq_handler(const struct ctl_table *ctl, int write, void
+@@ -207,21 +207,23 @@ static int nss_current_freq_handler(const struct ctl_table *ctl, int write, void
  	nss_runtime_samples.freq_scale_index = i;
  	nss_runtime_samples.initialized = 1;
  
@@ -209,7 +209,7 @@ index 5b83d13..7274842 100644
  
  	return ret;
  }
-@@ -264,15 +266,17 @@ static int nss_auto_scale_handler(const struct ctl_table *ctl, int write, void _
+@@ -257,15 +259,17 @@ static int nss_auto_scale_handler(const struct ctl_table *ctl, int write, void _
  	nss_runtime_samples.initialized = 0;
  	nss_cmd_buf.current_freq = nss_runtime_samples.freq_scale[nss_runtime_samples.freq_scale_index].frequency;
  
@@ -233,9 +233,9 @@ index 5b83d13..7274842 100644
 -	nss_work->stats_enable = 1;
 -	queue_work(nss_wq, (struct work_struct *)nss_work);
  
- 	nss_cmd_buf.auto_scale = 1;
+ 	nss_cmd_buf.auto_scale = 0;
  	nss_runtime_samples.freq_scale_ready = 1;
-@@ -749,7 +753,7 @@ nss_info("Init NSS driver");
+@@ -742,7 +746,7 @@ nss_info("Init NSS driver");
  	/*
  	 * Initial Workqueue
  	 */
@@ -650,10 +650,10 @@ index ea40cd0..9fe493e 100644
  	if (status != NSS_TX_SUCCESS) {
  		nss_warning("%px: nss_virt_if_msg failed\n", nss_ctx);
 diff --git a/nss_vlan.c b/nss_vlan.c
-index 3f55a4f..1f27fd5 100644
+index 23b5c0b..72b2e50 100644
 --- a/nss_vlan.c
 +++ b/nss_vlan.c
-@@ -389,9 +389,9 @@ void nss_unregister_vlan_if(uint32_t if_num)
+@@ -388,9 +388,9 @@ void nss_unregister_vlan_if(uint32_t if_num)
  
  	nss_assert(nss_vlan_verify_if_num(if_num));
  

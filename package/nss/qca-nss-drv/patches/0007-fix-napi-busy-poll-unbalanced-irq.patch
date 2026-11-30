@@ -61,7 +61,7 @@ Signed-off-by: Mohamed Radwan <mo-radwan1@users.noreply.github.com>
  	}
 
  	return processed;
-@@ -2651,8 +2655,9 @@ int nss_core_handle_napi_non_queue(struct napi_struct *napi, int budget)
+@@ -2651,7 +2655,8 @@ int nss_core_handle_napi_non_queue(struct napi_struct *napi, int budget)
  	struct int_ctx_instance *int_ctx = container_of(napi, struct int_ctx_instance, napi);
 
  	nss_core_handle_cause_nonqueue(int_ctx, int_ctx->cause, 0);

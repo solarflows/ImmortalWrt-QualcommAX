@@ -27,14 +27,14 @@ fi
 
 apk_mirror="$(uci -q get system.@imm_init[0].apk_mirror)"
 if [ -z "$apk_mirror" ]; then
-	apk_mirror="https://mirrors.vsean.net/openwrt"
+	apk_mirror="https://mirror.nju.edu.cn/immortalwrt"
 	uci -q batch <<-EOF
 		set system.@imm_init[0].apk_mirror="$apk_mirror"
 		commit system
 	EOF
 fi
 
-apk_arch="$(tr -d '[:space:]' < /etc/apk/arch 2>/dev/null)"
+apk_arch="$(tr -d ' \t\r\n' < /etc/apk/arch 2>/dev/null)"
 [ -n "$apk_arch" ] || apk_arch="$(. /etc/openwrt_release 2>/dev/null && echo "$DISTRIB_ARCH")"
 if [ -n "$apk_arch" ] && [ -d "/etc/apk/repositories.d" ]; then
 	cat > "/etc/apk/repositories.d/immortalwrt.list" <<-EOF

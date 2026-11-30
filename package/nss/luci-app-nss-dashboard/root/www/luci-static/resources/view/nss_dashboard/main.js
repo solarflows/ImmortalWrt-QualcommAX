@@ -80,9 +80,9 @@ var prevIrqTotals = {};
 var prevIrqTs = 0;
 var showAllFlows = false;
 var MAX_FLOWS_RENDER = 100;
-var clientSortKey = 'flowCount';
+var clientSortKey = 'rate';
 var clientSortDir = -1; // -1 = desc, 1 = asc
-var flowSortKey = 'pkts';
+var flowSortKey = 'rate';
 var flowSortDir = -1; // -1 = desc, 1 = asc
 var auditSortKey = 'total';
 var auditSortDir = -1; // -1 = desc, 1 = asc
@@ -356,21 +356,26 @@ function miniCpuStackedBlock(cpu) {
 	var s = Math.max(0, parseFloat(cpu.sys) || 0);
 	var si = Math.max(0, parseFloat(cpu.sirq) || 0);
 	return E('div', {
-		'class': 'fit-unit fit-unit-bar',
-		'title': 'CPU 总占用: ' + vn.toFixed(1) + '% (usr 用户态: ' + u.toFixed(1) + '% • sys 内核态: ' + s.toFixed(1) + '% • sirq 软中断: ' + si.toFixed(1) + '%)'
+		'class': 'nss-mini-meter',
+		'title': 'Host CPU ' + vn.toFixed(1) + '% | 蓝色=用户态(' + u.toFixed(1) + '%) · 黄色=内核态(' + s.toFixed(1) + '%) · 红色=软中断(' + si.toFixed(1) + '%)'
 	}, [
-		E('span', { 'class': 'fit-bar-label' }, [ 'CPU' ]),
-		chips.stack({ total: cpu.total, usr: cpu.usr, sys: cpu.sys, sirq: cpu.sirq, compact: true, height: 14, style: 'flex:1; min-width:0;' })
+		E('span', { 'class': 'nss-mini-label' }, [ 'CPU' ]),
+		chips.stack({ total: vn, usr: u, sys: s, sirq: si, wide: false })
 	]);
 }
 
 function miniBarBlock(label, value, isCpu, disabledText, titleText) {
+	var pct = parseFloat(value) || 0;
 	return E('div', {
-		'class': 'fit-unit fit-unit-bar',
-		'title': titleText || (label + ': ' + (value != null ? (value + '%') : (disabledText || _('待机'))))
+		'class': 'nss-mini-meter',
+		'title': titleText || (label + ': ' + (value != null ? (pct + '%') : (disabledText || _('待机'))))
 	}, [
-		E('span', { 'class': 'fit-bar-label' }, [ label ]),
-		chips.bar({ value: value, max: 100, disabledText: disabledText, title: titleText, height: 14, style: 'flex:1; min-width:0;' })
+		E('span', { 'class': 'nss-mini-label' }, [ label ]),
+		chips.gpuTrack(value != null ? pct : 0, {
+			wide: false,
+			okDefault: 'is-ok',
+			label: value != null ? (Math.round(pct) + '%') : (disabledText || '-')
+		})
 	]);
 }
 
@@ -429,7 +434,7 @@ function renderPollBadge(onRefreshToggle) {
 
 function makeForceRefreshBtn(btnId, labelText, onForceRefresh) {
 	var attrs = {
-		'class': 'btn cbi-button cbi-button-action fit-unit nss-btn-refresh',
+		'class': 'btn cbi-button cbi-button-action nss-btn-refresh',
 		'disabled': isRefreshing ? 'disabled' : null,
 		'title': _('跳过轮询等待，立即抓取最新遥测与当前子卡数据'),
 		'click': function(ev) {
@@ -445,13 +450,8 @@ function makeForceRefreshBtn(btnId, labelText, onForceRefresh) {
 function renderStickyBar(d, p, onRefreshToggle, onForceRefresh) {
 	var spec = chips.buildSpec(d, p);
 	var t = spec.temp;
-	var tempClass = (t >= 75) ? 'badge-danger' : (t >= 60) ? 'badge-warning' : 'badge-success';
-	var soc = spec.soc;
-	var cores = spec.cores;
-	var isDualNpu = spec.isDualNpu;
+	var tempClass = chips.tempBadgeCls(t);
 	var freqFull = spec.freq;
-	var totalConns = spec.conns;
-
 	var cpuLoad = calcCpuLoad(d ? d.cpu_ticks : null);
 	var activeRateBps = (chips.nssMetricsRateBps > 0) ? chips.nssMetricsRateBps : (nssGlobalRateBps || 0);
 	var throughputStr = fmtRate(activeRateBps);
@@ -459,88 +459,54 @@ function renderStickyBar(d, p, onRefreshToggle, onForceRefresh) {
 	var header = document.querySelector('header');
 	var navHeight = header ? header.offsetHeight : 40;
 
-	var fwVerShort = p.fw_version ? ('FW ' + (p.fw_version || '').replace(/^NSS\.(FW\.)?/, '')) : '';
-	var computeSub = (isDualNpu ? _('双核加速') : _('单核加速')) + (fwVerShort ? (' · ' + fwVerShort) : '');
+	var defTot = Number(d && d.pbuf_def_total || 0);
+	var defUsed = (defTot >= Number(d && d.pbuf_def_free || 0)) ? (defTot - Number(d && d.pbuf_def_free || 0)) : 0;
+	var defPct = defTot > 0 ? Math.round((defUsed * 100) / defTot) : 0;
 
-	// ── 仓 1: 核心算力 (3×2 紧凑矩阵) ──
-	var bayCompute = E('div', { 'class': 'bay-card bay-divider-right' }, [
-		E('div', { 'class': 'bay-title-bar' }, [
-			E('span', { 'title': _('高通 SoC 硬件架构、工作主频、CPU 三态负载、芯片结温与 NPU 负载') }, [
-				'⚡ ' + _('核心算力')
-			]),
-			E('span', { 'class': 'bay-title-sub', 'title': p.fw_version || '' }, [ computeSub ])
-		]),
-		E('div', { 'class': 'bay-grid-content' }, [
-			E('span', {
-				'class': 'badge badge-neutral fit-unit',
-				'title': _('高通网络子系统 (NSS) 硬件加速协处理器架构规格')
-			}, [ soc + ' ×' + cores ]),
-			E('span', {
-				'class': 'badge badge-neutral fit-unit',
-				'title': _('NSS 锁相环时钟频率')
-			}, [ freqFull ]),
-			E('span', {
-				'class': 'badge ' + tempClass + ' fit-unit',
-				'title': _('路由器 SoC 物理结温，来自内核热敏传感器实时监测')
-			}, [ _('结温') + ' ' + t.toFixed(1) + '°C' ]),
-			miniCpuStackedBlock(cpuLoad),
-			miniBarBlock('C0', d.core0_load || 0, false, null, 'NPU Core 0: ' + (d.core0_load || 0) + '%'),
-			isDualNpu
-				? ((d.core1_load !== null && d.core1_load !== undefined)
-					? miniBarBlock('C1', d.core1_load, false, null, 'NPU Core 1: ' + d.core1_load + '%')
-					: miniBarBlock('C1', null, false, _('待机'), _('NPU Core 1 物理待机 (无蜂窝/IPsec服务固件)')))
-				: miniBarBlock('C1', null, false, _('单核'), _('当前 SoC 为单核 NPU 架构'))
-		])
-	]);
+	var leftItems = [
+		miniCpuStackedBlock(cpuLoad),
+		miniBarBlock('NPU0', d.core0_load || 0, false, null, 'NSS Core 0 算力负载: ' + (d.core0_load || 0) + '% (stats/cpu_load_ubi)')
+	];
+	if (spec.isDualNpu && d.core1_load !== null && d.core1_load !== undefined) {
+		leftItems.push(miniBarBlock('NPU1', d.core1_load, false, null, 'NSS Core 1 算力负载: ' + d.core1_load + '%'));
+	}
+	if (defTot > 0) {
+		leftItems.push(E('div', {
+			'class': 'nss-mini-meter',
+			'title': 'NSS 常规数据包缓冲池占用: ' + defPct + '% (' + defUsed + ' / ' + defTot + ')'
+		}, [
+			E('span', { 'class': 'nss-mini-label' }, [ 'PBUF' ]),
+			chips.gpuTrack(defPct, { wide: false, label: defPct + '%' })
+		]));
+	}
 
-	// ── 仓 2: 硬件遥测 (3×2 紧凑矩阵；控制按钮直接嵌于标题右侧) ──
-	var bayTelemetry = E('div', { 'class': 'bay-card' }, [
-		E('div', { 'class': 'bay-title-bar' }, [
-			E('span', { 'title': _('硬件线速吞吐速率、微码心跳、ECM 并发流数、双栈分布、直通状态与冲突规避') }, [
-				'📊 ' + _('硬件遥测')
-			]),
-			E('div', { 'class': 'bay-inline-ctrl' }, [
-				renderPollBadge(onRefreshToggle),
-				makeForceRefreshBtn('btn-force-refresh', '↻ ' + _('刷新'), onForceRefresh)
-			])
+	var pollBadge = renderPollBadge(onRefreshToggle);
+	pollBadge.className = pollBadge.className.replace(' fit-unit', '') + ' nss-telem-poll';
+
+	var rightItems = [
+		E('span', { 'class': 'nss-mini-meter', 'title': _('NSS 硬件转发实时吞吐: ') + throughputStr }, [
+			E('span', { 'class': 'nss-mini-label' }, [ _('吞吐') ]),
+			E('strong', { 'class': 'nss-mono nss-telem-rate', 'style': 'color:var(--primary-color-high);' }, [ throughputStr ])
 		]),
-		E('div', { 'class': 'bay-grid-content' }, [
-			E('span', {
-				'class': 'badge badge-info fit-unit',
-				'title': _('当前经由 NSS 硬件卸载转发的实时线速吞吐速率: ') + throughputStr
-			}, [ _('吞吐') + ' ' + throughputStr ]),
-			E('span', {
-				'class': 'badge badge-info fit-unit',
-				'title': _('NSS 协处理器微码与 Linux 驱动之间的高频心跳计数 (pkts/s)')
-			}, [ E('span', { 'class': 'badge-dot' }), (d.heartbeat || 0).toLocaleString() + '/s' ]),
-			E('span', {
-				'class': 'badge badge-info fit-unit',
-				'title': _('当前经由高通增强连接管理器 (ECM) 卸载到硬件层线速转发的活跃流总数')
-			}, [ E('span', { 'class': 'badge-dot' }), 'ECM ' + totalConns.toLocaleString() + _('流') ]),
-			E('span', {
-				'class': 'badge badge-neutral fit-unit',
-				'title': 'IPv4: ' + (d.ecm_v4 || 0) + ' • IPv6: ' + (d.ecm_v6 || 0)
-			}, [ 'v4/6 ' + (d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0) ]),
-			E('span', {
-				'class': 'badge badge-success fit-unit',
-				'title': _('数据包由 NSS 硬件层线速路由与桥接，完全绕过 Linux 内核协议栈与 CPU 软中断')
-			}, [ E('span', { 'class': 'badge-dot' }), _('直通加速') ]),
-			E('span', {
-				'class': 'badge ' + ((d.conflict_detected === 1) ? 'badge-danger' : 'badge-neutral') + ' fit-unit',
-				'title': _('检测并阻断内核软分流 (flow_offloading) 等可能破坏 NSS ECM 硬件加速的冲突配置')
-			}, [ (d.conflict_detected === 1) ? ('⚠️ ' + _('已阻断冲突')) : ('🛡️ ' + _('冲突已防')) ])
-		])
-	]);
+		E('span', { 'class': 'nss-mini-meter', 'title': _('NSS 协处理器锁相环工作主频') }, [
+			E('span', { 'class': 'nss-mini-label' }, [ _('主频') ]),
+			E('strong', { 'class': 'nss-mono nss-telem-freq', 'style': 'color:var(--success-color-high);' }, [ freqFull ])
+		]),
+		E('span', {
+			'class': 'badge ' + tempClass + ' nss-telem-temp',
+			'title': 'SoC 热敏传感器 thermal_zone0: ' + t.toFixed(1) + '°C（<60°C 绿 / 60-74°C 橙 / ≥75°C 红）'
+		}, [ E('span', { 'class': 'badge-dot' }), t.toFixed(1) + '°C' ]),
+		pollBadge,
+		makeForceRefreshBtn('btn-force-refresh', '↻ ' + _('刷新'), onForceRefresh)
+	];
 
 	return E('div', {
 		'id': 'nss-sticky-telemetry-bar',
-		'class': 'cbi-section',
+		'class': 'nss-sticky-compact',
 		'style': 'top:' + navHeight + 'px;'
 	}, [
-		E('div', { 'class': 'three-bay-fixed' }, [
-			bayCompute,
-			bayTelemetry
-		])
+		E('div', { 'class': 'nss-sticky-left' }, leftItems),
+		E('div', { 'class': 'nss-sticky-right' }, rightItems)
 	]);
 }
 
@@ -564,13 +530,135 @@ function renderConflictBanner(d) {
 	]);
 }
 
-// ── 3. 子卡 A：状态总览 (Status) ──
-/* 状态页两栏行：左列标签（悬停提示），右列内容 */
+var histBw = [];
+var histNpu = [];
+var histCpu = [];
+var histPbuf = [];
+var histTs = [];
+var trendHoverRatio = null;
+var MAX_TREND_POINTS = 30;
+
+function pushTrendSample(bwMbps, npuPct, cpuPct, pbufPct) {
+	var now = new Date();
+	var pad2 = function(n) { return (n < 10 ? '0' : '') + n; };
+	var ts = pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
+	histTs.push(ts);
+	if (histTs.length > MAX_TREND_POINTS) histTs.shift();
+	histBw.push(Number(bwMbps || 0));
+	if (histBw.length > MAX_TREND_POINTS) histBw.shift();
+	histNpu.push(Math.max(0, Math.min(100, Number(npuPct || 0))));
+	if (histNpu.length > MAX_TREND_POINTS) histNpu.shift();
+	histCpu.push(Math.max(0, Math.min(100, Number(cpuPct || 0))));
+	if (histCpu.length > MAX_TREND_POINTS) histCpu.shift();
+	histPbuf.push(Math.max(0, Math.min(100, Number(pbufPct || 0))));
+	if (histPbuf.length > MAX_TREND_POINTS) histPbuf.shift();
+}
+
+function attachDualScroll(sectionEl, wrapId) {
+	var proxyInner = E('div', { 'style': 'width:1px; height:1px;' });
+	var proxy = E('div', { 'class': 'nss-scroll-proxy', 'style': 'display:none;' }, [ proxyInner ]);
+	var syncLock = false;
+
+	function syncSizes() {
+		var wrap = sectionEl.querySelector('#' + wrapId);
+		if (!wrap) return;
+		var sw = wrap.scrollWidth;
+		var cw = wrap.clientWidth;
+		if (sw > cw + 2) {
+			proxy.style.display = '';
+			proxyInner.style.width = sw + 'px';
+			proxy.scrollLeft = wrap.scrollLeft;
+		} else {
+			proxy.style.display = 'none';
+		}
+	}
+
+	proxy.addEventListener('scroll', function() {
+		if (syncLock) return;
+		syncLock = true;
+		var wrap = sectionEl.querySelector('#' + wrapId);
+		if (wrap) wrap.scrollLeft = proxy.scrollLeft;
+		syncLock = false;
+	}, { passive: true });
+
+	setTimeout(function() {
+		var wrap = sectionEl.querySelector('#' + wrapId);
+		if (wrap) {
+			wrap.addEventListener('scroll', function() {
+				if (syncLock) return;
+				syncLock = true;
+				proxy.scrollLeft = wrap.scrollLeft;
+				syncLock = false;
+			}, { passive: true });
+		}
+		syncSizes();
+	}, 0);
+
+	return { proxy: proxy, sync: syncSizes };
+}
+
+function buildMultiSvgTrend(seriesList) {
+	var ns = 'http://www.w3.org/2000/svg';
+	var w = 840, h = 96;
+	var padTop = 5, padBot = 5;
+	var plotH = h - padTop - padBot;
+	var svg = document.createElementNS(ns, 'svg');
+	svg.setAttribute('class', 'nss-svg-trend is-multi');
+	svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+	svg.setAttribute('preserveAspectRatio', 'none');
+
+	[ 0, 0.25, 0.5, 0.75, 1 ].forEach(function(frac) {
+		var y = (padTop + plotH * frac).toFixed(1);
+		var grid = document.createElementNS(ns, 'line');
+		grid.setAttribute('x1', '0'); grid.setAttribute('y1', y);
+		grid.setAttribute('x2', String(w)); grid.setAttribute('y2', y);
+		grid.setAttribute('stroke', (frac === 0 || frac === 1) ? 'var(--border-color-medium, rgba(128,128,128,0.32))' : 'var(--border-color-low, rgba(128,128,128,0.22))');
+		if (frac !== 0 && frac !== 1) grid.setAttribute('stroke-dasharray', '3,3');
+		grid.setAttribute('stroke-width', '1');
+		svg.appendChild(grid);
+	});
+
+	seriesList.forEach(function(s) {
+		var raw = s.data || [];
+		var list = (raw.length > 1) ? raw : [ raw[0] || 0, raw[0] || 0 ];
+		var minVal = (s.minVal != null) ? s.minVal : 0;
+		var maxVal = (s.maxVal != null) ? s.maxVal : 100;
+		var span = Math.max(1e-6, maxVal - minVal);
+		var pts = [];
+		for (var i = 0; i < list.length; i++) {
+			var x = (i * (w / Math.max(1, list.length - 1))).toFixed(1);
+			var clamped = Math.max(minVal, Math.min(maxVal, Number(list[i] || 0)));
+			var y = (h - padBot - ((clamped - minVal) / span) * plotH).toFixed(1);
+			pts.push(x + ',' + y);
+		}
+		var ptStr = pts.join(' ');
+
+		if (s.fill) {
+			var area = document.createElementNS(ns, 'polygon');
+			area.setAttribute('fill', s.fill);
+			area.setAttribute('points', '0,' + (h - padBot) + ' ' + ptStr + ' ' + w + ',' + (h - padBot));
+			svg.appendChild(area);
+		}
+
+		var line = document.createElementNS(ns, 'polyline');
+		line.setAttribute('fill', 'none');
+		line.setAttribute('stroke', s.stroke);
+		line.setAttribute('stroke-width', s.width || '1.8');
+		if (s.dash) line.setAttribute('stroke-dasharray', s.dash);
+		line.setAttribute('points', ptStr);
+		svg.appendChild(line);
+	});
+
+	return svg;
+}
+
+// ── 3. 子卡 A：状态总览 (Status - Carrier NOC-Debug 按行分区) ──
 function statusRow(label, hint, content) {
-	var tdAttrs = { 'class': 'td left nss-status-label' };
-	if (hint) tdAttrs.title = hint;
 	return E('tr', { 'class': 'tr' }, [
-		E('td', tdAttrs, [ label ]),
+		E('td', { 'class': 'td left nss-row-key', 'title': hint || '' }, [
+			label,
+			hint ? E('small', {}, [ hint ]) : null
+		]),
 		E('td', { 'class': 'td left' }, [ content ])
 	]);
 }
@@ -578,287 +666,364 @@ function statusRow(label, hint, content) {
 function renderStatusCard(d, p) {
 	var mods = (d && d.modules) ? d.modules : ((p && p.modules) ? p.modules : {});
 	var spec = chips.buildSpec(d, p);
-	var totalConns = spec.conns;
-	var isDualNpu = spec.isDualNpu;
-	var npuLabel = spec.npuLabel;
-	var freqVal = spec.freq;
+	var activeRateBps = (chips.nssMetricsRateBps > 0) ? chips.nssMetricsRateBps : (nssGlobalRateBps || 0);
+	var rateMbps = activeRateBps / 1e6;
+	var hasCpuTicks = Array.isArray(d.cpu_ticks) && d.cpu_ticks.length >= 7;
+	var cpu = hasCpuTicks ? calcCpuLoad(d.cpu_ticks) : { total: 0, usr: 0, sys: 0, sirq: 0 };
 
-	// 1. 协处理器与微码规格 (统一 3列 × 2行 112px 等宽卡片网格，突出 NPU 频率)
-	var rawFw = spec.rawFw;
-	var fwMask = spec.fwMask;
-	var fwShort = spec.fwShort;
-	var fwDisplay = spec.fwDisplay;
-	var heartbeatNum = spec.heartbeat.toLocaleString();
+	var defTot = Number(d.pbuf_def_total || 0);
+	var defUsed = (defTot >= Number(d.pbuf_def_free || 0)) ? (defTot - Number(d.pbuf_def_free || 0)) : 0;
+	var defPct = defTot > 0 ? ((defUsed * 100) / defTot) : 0;
+	var c0 = Number(d.core0_load || 0);
 
-	var specView = E('div', { 'class': 'nss-grid-3x112' }, [
-		E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('高通网络子系统 (NSS) SoC 芯片型号')
-		}, [ E('strong', {}, [ 'SoC:' ]), spec.soc ]),
-		E('span', {
-			'class': 'badge badge-info badge-tile-112',
-			'title': _('独立硬件网络协处理器核心拓扑')
-		}, [ E('strong', {}, [ _('架构:') ]), npuLabel ]),
-		E('span', {
-			'class': 'badge badge-success badge-tile-112',
-			'title': _('当前 NSS NPU 锁相环工作主频')
-		}, [ E('span', { 'class': 'badge-dot' }), E('strong', {}, [ _('主频:') ]), freqVal ]),
-		E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('NSS 硬件加速微码版本: ') + rawFw
-		}, [ E('strong', {}, [ 'FW:' ]), fwShort ]),
-		(fwMask && fwMask !== '0x0') ? E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('微码特性掩码 (fw_mask)')
-		}, [ E('strong', {}, [ _('掩码:') ]), fwMask ]) : E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('无扩展功能掩码 (标准固件)')
-		}, [ E('strong', {}, [ _('掩码:') ]), _('标准') ]),
-		E('span', {
-			'class': 'badge badge-success badge-tile-112',
-			'title': _('NPU 微码与内核驱动每秒高频心跳包采样 (pkts/s)')
-		}, [ E('strong', {}, [ _('心跳:') ]), heartbeatNum + '/s' ])
-	]);
+	pushTrendSample(rateMbps, c0, cpu.total, defPct);
 
-	// 2. 核心计算负载 (总宽锁死 348px，与 3×112px 网格右边缘严丝合缝对齐)
-	function loadRow(label, barEl, valueAttrs, valueText) {
-		var spanAttrs = {
-			'class': 'nss-num-cell',
-			'style': 'font-size:11px; font-weight:600; width:32px; min-width:32px; text-align:right;'
-		};
-		if (valueAttrs) {
-			if (valueAttrs.style) spanAttrs.style = valueAttrs.style;
-			if (valueAttrs.title) spanAttrs.title = valueAttrs.title;
+	var rawMinBw = Infinity, rawMaxBw = -Infinity;
+	for (var bi = 0; bi < histBw.length; bi++) {
+		var bv = Number(histBw[bi] || 0);
+		if (bv < rawMinBw) rawMinBw = bv;
+		if (bv > rawMaxBw) rawMaxBw = bv;
+	}
+	if (!isFinite(rawMinBw)) { rawMinBw = 0; rawMaxBw = 0; }
+	var bwMin, bwMax;
+	if (rawMaxBw <= rawMinBw) {
+		if (rawMaxBw <= 0) {
+			bwMin = 0;
+			bwMax = 0.1; /* 100K 默认小量程 */
+		} else {
+			bwMin = Math.max(0, rawMinBw * 0.8);
+			bwMax = rawMaxBw * 1.2;
 		}
-		return E('div', { 'style': 'display:flex; align-items:center; gap:8px;' }, [
-			E('span', { 'style': 'width:48px; min-width:48px; font-size:11px; white-space:nowrap;' }, [ label ]),
-			E('div', { 'style': 'flex:1;' }, [ barEl ]),
-			E('span', spanAttrs, [ valueText ])
-		]);
-	}
-
-	var computeLoadElements = [];
-	if (Array.isArray(d.cpu_ticks) && d.cpu_ticks.length >= 7) {
-		var cpu = calcCpuLoad(d.cpu_ticks);
-		computeLoadElements.push(loadRow('CPU:', hostCpuProgressbar(cpu.total, cpu.usr, cpu.sys, cpu.sirq), null, cpu.total.toFixed(0) + '%'));
-	}
-
-	computeLoadElements.push(loadRow('Core 0:', progressbar(d.core0_load || 0, 100), null, (d.core0_load || 0) + '%'));
-
-	if (isDualNpu) {
-		var isCore1Active = (d.core1_load !== null && d.core1_load !== undefined);
-		computeLoadElements.push(loadRow('Core 1:',
-			isCore1Active ? progressbar(d.core1_load, 100) : progressbar(null, 100, _('休眠待机')),
-			isCore1Active ? null : {
-				'style': 'font-size:11px; font-weight:600; width:32px; min-width:32px; text-align:right; color:var(--text-color-medium);',
-				'title': _('NPU Core 1 物理待机 (无蜂窝/IPsec服务固件)')
-			},
-			isCore1Active ? ((d.core1_load || 0) + '%') : _('待机')));
-	}
-
-	var computeLoadView = E('div', { 'class': 'nss-load-box-348' }, computeLoadElements);
-
-	// 3. 模块状态 (7 大加速引擎徽章，严格统一 3×112px 等宽网格)
-	var wifiChip = (d.wifi_offload === 1)
-		? moduleChip('Wi-Fi', 2, _('已加速'), _('ath11k wifili 硬件加速已就绪 (802.11s Mesh 支持)'))
-		: moduleChip('Wi-Fi', 0, _('主机模式'), _('无线数据流未经 NSS 卸载'));
-
-	var sqmVal = (p && p.sqm != null) ? p.sqm : (d.sqm != null ? d.sqm : -1);
-	var sqmChip;
-	if (sqmVal === 2) {
-		sqmChip = moduleChip('SQM', 2, _('硬件队列'), _('NSS 硬件队列加速运行中 (CAKE/FQ-CoDel 硬件调度)'));
-	} else if (sqmVal === 1) {
-		sqmChip = moduleChip('SQM', 1, _('主机队列'), _('主机软件队列整形运行中'));
-	} else if (sqmVal === 0) {
-		sqmChip = moduleChip('SQM', 0, _('未启用'), _('未启用 (已配置备用)'));
 	} else {
-		sqmChip = moduleChip('SQM', 0, _('未安装'), _('未安装 sqm-scripts'));
+		var bwSpan = rawMaxBw - rawMinBw;
+		bwMin = Math.max(0, rawMinBw - bwSpan * 0.15);
+		bwMax = rawMaxBw + bwSpan * 0.15;
+		if (bwMin < rawMaxBw * 0.05) bwMin = 0;
+	}
+	function fmtBwTick(mbps) {
+		if (mbps <= 0) return '0';
+		if (mbps >= 1000) return (mbps / 1000).toFixed(2).replace(/\.?0+$/, '') + 'G';
+		if (mbps >= 10) return Math.round(mbps) + 'M';
+		if (mbps >= 1) return mbps.toFixed(1).replace(/\.0$/, '') + 'M';
+		return Math.round(mbps * 1000) + 'K';
 	}
 
-	var modulesView = E('div', { 'class': 'nss-grid-3x112' }, [
-		moduleChip('Bridge', mods.bridge),
-		moduleChip('VLAN', mods.vlan),
-		moduleChip('PPPoE', mods.pppoe),
-		wifiChip,
-		moduleChip('Qdisc', mods.qdisc),
-		sqmChip,
-		moduleChip('EIP-197', mods.crypto)
-	]);
-
-	// 4. 流表与环境温度 (每行 3 个 112px 等宽卡片网格)
-	var ecmTotalChip = E('span', {
-		'class': 'badge badge-info badge-tile-112',
-		'title': _('当前经由高通增强连接管理器 (ECM) 卸载的硬件并发流总数')
-	}, [
-		E('span', { 'class': 'badge-dot' }),
-		E('strong', {}, [ 'ECM:' ]),
-		totalConns.toLocaleString() + ' ' + _('流')
-	]);
-
-	var ecmDistChip = E('span', {
-		'class': 'badge badge-neutral badge-tile-112',
-		'title': 'IPv4: ' + (d.ecm_v4 || 0) + ' • IPv6: ' + (d.ecm_v6 || 0)
-	}, [
-		E('strong', {}, [ 'v4/v6:' ]),
-		(d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0)
-	]);
-
-	var flowChips = [
-		E('span', { 'class': 'badge badge-neutral badge-tile-112' }, [ E('strong', {}, [ 'TCP:' ]), (d.ecm_tcp || 0) ]),
-		E('span', { 'class': 'badge badge-neutral badge-tile-112' }, [ E('strong', {}, [ 'UDP:' ]), (d.ecm_udp || 0) ]),
-		E('span', { 'class': 'badge badge-neutral badge-tile-112' }, [ E('strong', {}, [ 'Other:' ]), (d.ecm_other || 0) ]),
-		E('span', { 'class': 'badge badge-info badge-tile-112' }, [ E('strong', {}, [ 'IPv4:' ]), (d.ecm_v4 || 0) ]),
-		E('span', { 'class': 'badge badge-info badge-tile-112' }, [ E('strong', {}, [ 'IPv6:' ]), (d.ecm_v6 || 0) ])
-	];
-
-	var tempElements = [];
-	if (d.cpu_temp && parseFloat(d.cpu_temp) > 0)
-		tempElements.push(tempBadge('CPU', d.cpu_temp));
-
-	var radios = d.radios || [];
-	for (var i = 0; i < radios.length; i++) {
-		if (radios[i].temp && parseFloat(radios[i].temp) > 0)
-			tempElements.push(tempBadge(radios[i].id, radios[i].temp));
-	}
-	if (!tempElements.length)
-		tempElements.push(badge('badge-neutral badge-tile-112', _('未检测到温度')));
-
-	function fmtCompactCount(n) {
-		n = Number(n || 0);
-		if (n >= 1000000000) return (n / 1000000000).toFixed(2) + 'B';
-		if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
-		if (n >= 10000) return (n / 1000).toFixed(1) + 'K';
-		return n.toLocaleString();
-	}
-
-	function pbufRow(label, freeCnt, totalCnt) {
-		var tot = Number(totalCnt || 0);
-		var fre = Number(freeCnt || 0);
-		var used = (tot >= fre) ? (tot - fre) : 0;
-		var usedPct = tot > 0 ? Math.round((used * 100) / tot) : 0;
-		var freePct = tot > 0 ? Math.round((fre * 100) / tot) : 0;
-		return E('div', { 'style': 'display:flex; align-items:center; gap:8px;' }, [
-			E('span', { 'style': 'width:48px; min-width:48px; font-size:11px; white-space:nowrap;' }, [ label ]),
-			E('div', { 'style': 'flex:1;', 'title': _('空闲 %s / 总量 %s (剩余 %d%%)').format(fre.toLocaleString(), tot.toLocaleString(), freePct) }, [
-				progressbar(usedPct, 100, usedPct + '% (' + fre.toLocaleString() + '/' + tot.toLocaleString() + ')')
-			]),
-			E('span', { 'class': 'nss-num-cell', 'style': 'font-size:11px; font-weight:600; width:54px; min-width:54px; text-align:right;' }, [
-				freePct + '% ' + _('剩')
-			])
+	function legendItem(color, label, valText) {
+		return E('span', { 'class': 'nss-trend-item' }, [
+			E('span', { 'class': 'nss-trend-dot', 'style': 'background:' + color + ';' }),
+			E('span', {}, [ label + ':' ]),
+			E('strong', { 'style': 'color:var(--text-color-high);' }, [ valText ])
 		]);
 	}
 
-	var hasPbuf = (Number(d.pbuf_def_total || 0) > 0 || Number(d.pbuf_ocm_total || 0) > 0);
-	var pbufView = hasPbuf ? E('div', { 'class': 'nss-load-box-348' }, [
-		pbufRow(_('默认池:'), d.pbuf_def_free, d.pbuf_def_total),
-		pbufRow(_('片上池:'), d.pbuf_ocm_free, d.pbuf_ocm_total)
-	]) : null;
+	var yIndexLeft = E('div', { 'class': 'nss-trend-yindex is-left' }, [
+		E('span', {}, [ '100%' ]),
+		E('span', {}, [ '75%' ]),
+		E('span', {}, [ '50%' ]),
+		E('span', {}, [ '25%' ]),
+		E('span', {}, [ '0%' ])
+	]);
 
+	var bwRange = bwMax - bwMin;
+	var yIndexRight = E('div', { 'class': 'nss-trend-yindex is-right' }, [
+		E('span', {}, [ fmtBwTick(bwMax) ]),
+		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.75) ]),
+		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.5) ]),
+		E('span', {}, [ fmtBwTick(bwMin + bwRange * 0.25) ]),
+		E('span', {}, [ fmtBwTick(bwMin) ])
+	]);
+
+	var crosshair = E('div', { 'class': 'nss-trend-crosshair', 'style': 'display:none;' });
+	var mBw = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--primary-color-high, #1976d2);' });
+	var mNpu = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--success-color-high, #00ac59);' });
+	var mCpu = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--warn-color-high, #efbd0b);' });
+	var mPbuf = E('span', { 'class': 'nss-trend-marker', 'style': 'display:none; background:var(--error-color-high, #f62b12);' });
+	var tipBox = E('div', { 'class': 'nss-trend-tooltip', 'style': 'display:none;' });
+
+	var trendWrap = E('div', { 'class': 'nss-trend-wrap' }, [
+		buildMultiSvgTrend([
+			{
+				data: histBw,
+				minVal: bwMin,
+				maxVal: bwMax,
+				stroke: 'var(--primary-color-high, #1976d2)',
+				fill: 'color-mix(in srgb, var(--primary-color-high, #1976d2) 14%, transparent)',
+				width: '2'
+			},
+			{
+				data: histNpu,
+				maxVal: 100,
+				stroke: 'var(--success-color-high, #00ac59)',
+				width: '1.8'
+			},
+			{
+				data: histCpu,
+				maxVal: 100,
+				stroke: 'var(--warn-color-high, #efbd0b)',
+				width: '1.6'
+			},
+			{
+				data: histPbuf,
+				maxVal: 100,
+				stroke: 'var(--error-color-high, #f62b12)',
+				width: '1.6',
+				dash: '4,2'
+			}
+		]),
+		crosshair,
+		mBw, mNpu, mCpu, mPbuf,
+		tipBox
+	]);
+
+	function updateCrosshairAt(ratio) {
+		var len = histBw.length;
+		if (len < 1) return;
+		var clampedRatio = Math.max(0, Math.min(1, ratio));
+		var idx = (len === 1) ? 0 : Math.round(clampedRatio * (len - 1));
+		var xPct = (len === 1) ? 0 : (idx / (len - 1)) * 100;
+		var xStr = xPct.toFixed(2) + '%';
+
+		crosshair.style.display = '';
+		crosshair.style.left = xStr;
+
+		function placeMarker(el, val, minVal, maxVal) {
+			var lo = (minVal != null) ? minVal : 0;
+			var hi = (maxVal != null) ? maxVal : 100;
+			var norm = Math.max(0, Math.min(1, (Number(val || 0) - lo) / Math.max(1e-6, hi - lo)));
+			var yPx = (96 - 5 - norm * (96 - 10));
+			el.style.display = '';
+			el.style.left = xStr;
+			el.style.top = yPx.toFixed(1) + 'px';
+		}
+
+		var bwVal = histBw[idx] || 0;
+		var npuVal = histNpu[idx] || 0;
+		var cpuVal = histCpu[idx] || 0;
+		var pbufVal = histPbuf[idx] || 0;
+		var tsVal = histTs[idx] || '';
+
+		placeMarker(mBw, bwVal, bwMin, bwMax);
+		placeMarker(mNpu, npuVal, 0, 100);
+		placeMarker(mCpu, cpuVal, 0, 100);
+		placeMarker(mPbuf, pbufVal, 0, 100);
+
+		tipBox.textContent = '';
+		tipBox.appendChild(E('div', { 'class': 'nss-tip-ts' }, [ tsVal || ('#' + (idx + 1)) ]));
+		[
+			{ c: 'var(--primary-color-high, #1976d2)', k: _('吞吐'), v: fmtRate(bwVal * 1e6) },
+			{ c: 'var(--success-color-high, #00ac59)', k: 'NPU0', v: npuVal.toFixed(0) + '%' },
+			{ c: 'var(--warn-color-high, #efbd0b)',    k: 'CPU',  v: cpuVal.toFixed(1) + '%' },
+			{ c: 'var(--error-color-high, #f62b12)',   k: 'PBUF', v: pbufVal.toFixed(1) + '%' }
+		].forEach(function(row) {
+			tipBox.appendChild(E('div', { 'class': 'nss-tip-row' }, [
+				E('span', { 'class': 'nss-trend-dot', 'style': 'background:' + row.c + ';' }),
+				E('span', {}, [ row.k ]),
+				E('strong', {}, [ row.v ])
+			]));
+		});
+
+		tipBox.style.display = '';
+		if (xPct > 55) {
+			tipBox.style.left = 'auto';
+			tipBox.style.right = (100 - xPct + 1.5).toFixed(2) + '%';
+		} else {
+			tipBox.style.right = 'auto';
+			tipBox.style.left = (xPct + 1.5).toFixed(2) + '%';
+		}
+	}
+
+	trendWrap.addEventListener('mousemove', function(ev) {
+		var rect = trendWrap.getBoundingClientRect();
+		if (rect.width <= 0) return;
+		trendHoverRatio = (ev.clientX - rect.left) / rect.width;
+		updateCrosshairAt(trendHoverRatio);
+	}, { passive: true });
+
+	trendWrap.addEventListener('mouseleave', function() {
+		trendHoverRatio = null;
+		crosshair.style.display = 'none';
+		mBw.style.display = 'none';
+		mNpu.style.display = 'none';
+		mCpu.style.display = 'none';
+		mPbuf.style.display = 'none';
+		tipBox.style.display = 'none';
+	}, { passive: true });
+
+	if (trendHoverRatio !== null) {
+		updateCrosshairAt(trendHoverRatio);
+	}
+
+	var trends = E('div', { 'class': 'nss-noc-section' }, [
+		E('div', {
+			'class': 'nss-noc-head',
+			'title': _('左轴 0–100% (NPU0 / Host CPU / PBUF 常规)，右轴自适应吞吐量程 (Mbps)，移动鼠标查看各时刻详情')
+		}, [
+			E('span', {}, [ _('实时多维遥测趋势') ]),
+			E('div', { 'class': 'nss-trend-legend' }, [
+				legendItem('var(--primary-color-high, #1976d2)', _('吞吐'), fmtRate(activeRateBps)),
+				legendItem('var(--success-color-high, #00ac59)', 'NPU0', c0 + '%'),
+				legendItem('var(--warn-color-high, #efbd0b)', 'CPU', cpu.total.toFixed(1) + '%'),
+				legendItem('var(--error-color-high, #f62b12)', 'PBUF', defPct.toFixed(1) + '%')
+			])
+		]),
+		E('div', { 'class': 'nss-noc-body' }, [
+			E('div', { 'class': 'nss-trend-grid' }, [
+				yIndexLeft,
+				trendWrap,
+				yIndexRight
+			])
+		])
+	]);
+
+	// 1. 处理器与微码 (3列等宽 KV)
+	var hwSpecNode = chips.kvGrid([
+		{ k: 'SoC 平台', v: spec.soc, hint: _('高通网络子系统 (NSS) SoC 芯片型号') },
+		{ k: 'NPU 拓扑', v: spec.cores + ' 核', hint: _('独立硬件网络协处理器核心数') },
+		{ k: 'NSS 主频', v: spec.freq || '-', color: 'var(--success-color-high)', hint: _('当前锁相环工作主频 (/proc/sys/dev/nss/clock/current_freq)') },
+		{ k: '固件版本', v: spec.fwShort || '-', hint: spec.rawFw || '' },
+		{ k: '特性掩码', v: (spec.fwMask && spec.fwMask !== '0x0') ? spec.fwMask : _('标准'), hint: _('NSS Firmware 启用特性位掩码') },
+		{ k: 'N2H 心跳', v: spec.heartbeat.toLocaleString() + '/s', hint: _('NPU 与 Host 间实时心跳包频度 (stats/n2h)') }
+	], 3);
+
+	// 2. 算力与缓冲水位 (Host CPU 三色 GPU 叠加 + NPU + PBUF 常规/OCM)
+	var loadRows = [];
+	if (hasCpuTicks) {
+		loadRows.push(E('div', {
+			'class': 'nss-load-row',
+			'title': 'Host CPU 总负载 ' + cpu.total.toFixed(1) + '% | 蓝色=用户态(' + cpu.usr.toFixed(1) + '%) · 黄色=内核态(' + cpu.sys.toFixed(1) + '%) · 红色=软中断(' + cpu.sirq.toFixed(1) + '%)'
+		}, [
+			E('span', { 'class': 'nss-load-name' }, [ 'Host CPU' ]),
+			chips.stack({ total: cpu.total, usr: cpu.usr, sys: cpu.sys, sirq: cpu.sirq }),
+			E('span', { 'class': 'nss-load-val' }, chips.cpuLegend(cpu))
+		]));
+	}
+	loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'NPU Core 0 算力负载: ' + c0 + '% (stats/cpu_load_ubi)' }, [
+		E('span', { 'class': 'nss-load-name' }, [ 'NPU Core 0' ]),
+		chips.gpuTrack(c0, { okDefault: 'is-ok', label: c0 + '%' })
+	]));
+	if (spec.isDualNpu) {
+		var isCore1Active = (d.core1_load !== null && d.core1_load !== undefined);
+		var c1 = isCore1Active ? Number(d.core1_load || 0) : 0;
+		loadRows.push(E('div', {
+			'class': 'nss-load-row',
+			'title': isCore1Active ? ('NPU Core 1 算力负载: ' + c1 + '%') : _('NPU Core 1 物理待机')
+		}, [
+			E('span', { 'class': 'nss-load-name' }, [ 'NPU Core 1' ]),
+			chips.gpuTrack(c1, { okDefault: isCore1Active ? 'is-ok' : '', label: isCore1Active ? (c1 + '%') : _('待机') })
+		]));
+	}
+	if (defTot > 0) {
+		loadRows.push(E('div', { 'class': 'nss-load-row', 'title': _('NSS N2H 常规缓冲池已用比例 (stats/n2h)') }, [
+			E('span', { 'class': 'nss-load-name' }, [ 'PBUF 常规' ]),
+			chips.gpuTrack(defPct, { label: defPct.toFixed(1) + '%' }),
+			E('span', { 'class': 'nss-load-val' }, [ defUsed + '/' + defTot ])
+		]));
+	}
+	var ocmTot = Number(d.pbuf_ocm_total || 0);
+	var ocmUsed = (ocmTot >= Number(d.pbuf_ocm_free || 0)) ? (ocmTot - Number(d.pbuf_ocm_free || 0)) : 0;
+	var ocmPct = ocmTot > 0 ? ((ocmUsed * 100) / ocmTot) : 0;
+	if (ocmTot > 0) {
+		loadRows.push(E('div', { 'class': 'nss-load-row', 'title': _('NSS 片上高速缓存已用比例 (stats/n2h)') }, [
+			E('span', { 'class': 'nss-load-name' }, [ 'PBUF OCM' ]),
+			chips.gpuTrack(ocmPct, { okDefault: 'is-ok', label: ocmPct.toFixed(1) + '%' }),
+			E('span', { 'class': 'nss-load-val' }, [ ocmUsed + '/' + ocmTot ])
+		]));
+	}
+	var computeLoadView = E('div', { 'class': 'nss-load-list' }, loadRows);
+
+	// 3. kmod 加速模块 (4×2 简洁颜色徽章 + hover tooltip)
+	var modulesView = chips.kmodGrid(Object.assign({ sqm: (p && p.sqm != null) ? p.sqm : d.sqm }, d), mods);
+
+	// 4. 流表与加速引擎 (4列 KV)
 	var qDrops = Number(d.queue_drops || 0);
 	var aErrs = Number(d.alloc_errors || 0);
-	var engineHitView = E('div', { 'class': 'nss-grid-3x112' }, [
-		E('span', {
-			'class': 'badge badge-info badge-tile-112',
-			'title': _('NSS IPv4 硬件加速 Hash 命中总包数: ') + Number(d.ipv4_hits || 0).toLocaleString()
-		}, [ E('strong', {}, [ 'v4命中:' ]), fmtCompactCount(d.ipv4_hits) ]),
-		E('span', {
-			'class': 'badge badge-info badge-tile-112',
-			'title': _('NSS IPv6 硬件加速 Hash 命中总包数: ') + Number(d.ipv6_hits || 0).toLocaleString()
-		}, [ E('strong', {}, [ 'v6命中:' ]), fmtCompactCount(d.ipv6_hits) ]),
-		E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('NSS PPPoE 硬件卸载收发总包数: ') + Number(d.pppoe_pkts || 0).toLocaleString()
-		}, [ E('strong', {}, [ 'PPPoE:' ]), fmtCompactCount(d.pppoe_pkts) ]),
-		E('span', {
-			'class': 'badge badge-neutral badge-tile-112',
-			'title': _('PPE 硬件路由流表当前活跃条数 (IPv4 / IPv6)')
-		}, [ E('strong', {}, [ 'PPE表:' ]), (d.ppe_v4_flows || 0) + '/' + (d.ppe_v6_flows || 0) ]),
-		E('span', {
-			'class': 'badge ' + (qDrops > 0 ? 'badge-danger' : 'badge-success') + ' badge-tile-112',
-			'title': _('N2H / eth_rx / IPv4 / IPv6 / PPPoE 全队列累计丢包')
-		}, [ E('span', { 'class': 'badge-dot' }), E('strong', {}, [ _('丢包:') ]), qDrops.toLocaleString() ]),
-		E('span', {
-			'class': 'badge ' + (aErrs > 0 ? 'badge-danger' : 'badge-success') + ' badge-tile-112',
-			'title': _('NBUF / 分页缓冲分配错误及发送队列满累计次数')
-		}, [ E('span', { 'class': 'badge-dot' }), E('strong', {}, [ _('异常:') ]), aErrs.toLocaleString() ])
+	var flowEngineView = E('div', { 'style': 'display:flex; flex-direction:column; gap:8px;' }, [
+		chips.kvGrid([
+			{ k: '实时吞吐',   v: fmtRate(activeRateBps), color: 'var(--primary-color-high)', hint: _('NSS 硬件转发实时线速吞吐') },
+			{ k: 'ECM 活跃流', v: spec.conns + ' (' + (d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0) + ')', hint: '高通 ECM 硬件加速活跃流数 (IPv4: ' + (d.ecm_v4 || 0) + ' / IPv6: ' + (d.ecm_v6 || 0) + ')' },
+			{ k: 'TCP / UDP',  v: (d.ecm_tcp || 0) + ' / ' + (d.ecm_udp || 0), hint: _('活跃流按传输层协议分布') },
+			{ k: 'PPE 硬表',   v: 'v4:' + (d.ppe_v4_flows || 0) + ' / v6:' + (d.ppe_v6_flows || 0), hint: _('PPE + NSS 联合硬件转发表项数') }
+		], 4),
+		chips.kvGrid([
+			{ k: 'ipv4_hash_hits', v: chips.fmtCompactCount(d.ipv4_hits), hint: 'stats/ipv4: ' + Number(d.ipv4_hits || 0).toLocaleString() + ' pkts' },
+			{ k: 'ipv6_hash_hits', v: chips.fmtCompactCount(d.ipv6_hits), hint: 'stats/ipv6: ' + Number(d.ipv6_hits || 0).toLocaleString() + ' pkts' },
+			{ k: 'pppoe_rx_tx',    v: chips.fmtCompactCount(d.pppoe_pkts), hint: 'stats/pppoe: ' + Number(d.pppoe_pkts || 0).toLocaleString() + ' pkts' },
+			{ k: '丢包 / 异常',    v: qDrops + ' / ' + aErrs, color: (qDrops || aErrs) ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: _('全队列丢包 / NBUF 分配错误') }
+		], 4)
 	]);
 
-	var sqmHwView = (d.sqm_hw === 1) ? E('div', { 'class': 'nss-grid-3x112' }, [
-		E('span', { 'class': 'badge badge-info badge-tile-112', 'title': _('nsstbl 上行整形总速率上限') }, [
-			E('strong', {}, [ _('上行:') ]), d.sqm_eg_rate || '-'
-		]),
-		E('span', { 'class': 'badge badge-success badge-tile-112', 'title': _('上行高优快车道 (nsspfifo) 放行包数') }, [
-			E('span', { 'class': 'badge-dot' }), E('strong', {}, [ _('快道:') ]), fmtCompactCount(d.sqm_eg_fast)
-		]),
-		E('span', { 'class': 'badge badge-neutral badge-tile-112', 'title': _('上行 nssfq_codel 总包 / 主动丢包: %s / %s').format(Number(d.sqm_eg_codel || 0).toLocaleString(), Number(d.sqm_eg_drops || 0).toLocaleString()) }, [
-			E('strong', {}, [ _('控流:') ]), fmtCompactCount(d.sqm_eg_drops) + ' ' + _('丢')
-		]),
-		E('span', { 'class': 'badge badge-info badge-tile-112', 'title': _('ifb nsstbl 下行整形总速率上限') }, [
-			E('strong', {}, [ _('下行:') ]), d.sqm_ig_rate || '-'
-		]),
-		E('span', { 'class': 'badge badge-success badge-tile-112', 'title': _('下行高优快车道 (nsspfifo) 放行包数') }, [
-			E('span', { 'class': 'badge-dot' }), E('strong', {}, [ _('快道:') ]), fmtCompactCount(d.sqm_ig_fast)
-		]),
-		E('span', { 'class': 'badge badge-neutral badge-tile-112', 'title': _('下行 nssfq_codel 总包 / 主动丢包: %s / %s').format(Number(d.sqm_ig_codel || 0).toLocaleString(), Number(d.sqm_ig_drops || 0).toLocaleString()) }, [
-			E('strong', {}, [ _('控流:') ]), fmtCompactCount(d.sqm_ig_drops) + ' ' + _('丢')
-		])
-	]) : null;
+	// 5. SQM 硬件队列
+	var sqmView = null;
+	if (d.sqm_hw === 1) {
+		sqmView = E('div', { 'style': 'overflow-x:auto; max-width:100%;' }, [
+			E('table', { 'class': 'table nss-noc-table nss-sqm-table' }, [
+				E('tr', { 'class': 'tr table-titles' }, [
+					E('th', { 'class': 'th' }, [ _('方向 / 接口') ]),
+					E('th', { 'class': 'th' }, [ _('整形队列') ]),
+					E('th', { 'class': 'th nss-num-r', 'title': _('高优快道 (nsspfifo)') }, [ _('高优快道') ]),
+					E('th', { 'class': 'th nss-num-r', 'title': _('CoDel 主动丢包') }, [ _('CoDel 丢包') ])
+				]),
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [ E('strong', {}, [ _('上行 (wan)') ]) ]),
+					E('td', { 'class': 'td' }, [ 'nsstbl ' + (d.sqm_eg_rate || '-') ]),
+					E('td', { 'class': 'td nss-num-r', 'style': 'color:var(--primary-color-high);' }, [ Number(d.sqm_eg_fast || 0).toLocaleString() + ' pkts' ]),
+					E('td', { 'class': 'td nss-num-r', 'style': 'color:var(--text-color-medium);' }, [ Number(d.sqm_eg_drops || 0).toLocaleString() + ' pkts' ])
+				]),
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [ E('strong', {}, [ _('下行 (ifb)') ]) ]),
+					E('td', { 'class': 'td' }, [ 'nsstbl ' + (d.sqm_ig_rate || '-') ]),
+					E('td', { 'class': 'td nss-num-r', 'style': 'color:var(--primary-color-high);' }, [ Number(d.sqm_ig_fast || 0).toLocaleString() + ' pkts' ]),
+					E('td', { 'class': 'td nss-num-r', 'style': 'color:var(--text-color-medium);' }, [ Number(d.sqm_ig_drops || 0).toLocaleString() + ' pkts' ])
+				])
+			])
+		]);
+	}
+
+	// 6. 硬件结温（紧凑小徽章）
+	var radios = d.radios || [];
+	var tempRadioView = chips.tempGrid(spec.temp, radios);
 
 	var statusRows = [
-		statusRow(_('协处理器'), _('高通独立网络子系统架构规格、NPU 频率与微码版本'), specView),
-		statusRow(_('核心负载'), _('Linux 主机通用处理器 (usr/sys/sirq) 与 NSS 协处理器独立算力负载'), computeLoadView),
-		statusRow(_('模块状态'), _('底层驱动与加速子系统卸载状态：Bridge(桥接)、PPPoE(拨号)、Wi-Fi(无线通道)、SQM(队列整形)、VLAN(虚网)、Qdisc(流量控制)、EIP-197(硬件加解密)'), modulesView),
-		statusRow(_('流表状态'), _('当前经由高通增强连接管理器 (ECM) 卸载到硬件层线速转发的活跃流数与 v4/v6 概况'),
-			E('div', { 'class': 'nss-grid-3x112' }, [
-				ecmTotalChip,
-				ecmDistChip,
-				badge('badge-success badge-tile-112', _('硬件直通中'), true)
-			])),
-		statusRow(_('协议分布'), _('当前经由 NSS 硬件卸载的 IPv4 / IPv6 及 TCP / UDP 活跃连接流详细分布'),
-			E('div', { 'class': 'nss-grid-3x112' }, flowChips))
+		statusRow(_('处理器与微码'), 'nss/clock · fw', hwSpecNode),
+		statusRow(_('算力与缓冲水位'), 'cpu_load_ubi · n2h', computeLoadView),
+		statusRow(_('kmod 加速模块'), 'hover 看状态详情', modulesView),
+		statusRow(_('流表与加速引擎'), 'ecm · qca-nss-drv/stats', flowEngineView)
 	];
-	if (pbufView) {
-		statusRows.push(statusRow(_('缓冲水位'), _('NSS N2H 默认缓冲池与片上 OCM 缓冲池实时空闲水位'), pbufView));
+	if (sqmView) {
+		statusRows.push(statusRow(_('SQM 硬件队列'), 'tc -s qdisc', sqmView));
 	}
-	statusRows.push(statusRow(_('加速实绩'), _('NSS IPv4/IPv6 Hash 命中、PPPoE 卸载包量、PPE 硬表及全队列零丢包健康监测'), engineHitView));
-	if (sqmHwView) {
-		statusRows.push(statusRow(_('SQM 队列'), _('nss-edma.qos 硬件队列实况：上下行速率上限、nssqos 高优快车道放行与 CoDel 主动控流'), sqmHwView));
-	}
-	statusRows.push(statusRow(_('硬件结温'), _('路由器 SoC 物理结温与 Wi-Fi 射频芯片温度实时监控'),
-		E('div', { 'class': 'nss-grid-3x112' }, tempElements)));
+	statusRows.push(statusRow(_('硬件结温'), 'thermal · ath11k/hwmon', tempRadioView));
 
-	var statusTable = E('div', { 'class': 'cbi-section' }, [
-		E('div', { 'class': 'cbi-section-node' }, [
-			E('table', { 'class': 'table nss-status-table' }, [
-				E('tbody', {}, statusRows)
-			])
+	var nocSection = E('div', { 'class': 'nss-noc-section' });
+	nocSection.appendChild(E('div', { 'class': 'nss-noc-body', 'style': 'padding:4px 10px; overflow-x:hidden;' }, [
+		E('table', { 'class': 'table nss-row-table nss-noc-table' }, [
+			E('tbody', {}, statusRows)
 		])
-	]);
+	]));
 
-	return statusTable;
+	return E('div', {}, [ trends, nocSection ]);
 }
 
 // ── 4. 子卡 B：运行设置 (Settings) ──
 function renderControlCard(s, d, p, onSaved) {
-	var isDualNpu = (d && d.cores !== 1);
-	var npuLabel = isDualNpu ? 'NPU ×2' : 'NPU ×1';
+	var cores = (p && p.cores != null) ? p.cores : (d && d.cores != null ? d.cores : 1);
+	var isDualNpu = (cores > 1);
+	var npuLabel = isDualNpu ? ('NPU ×' + cores) : 'NPU ×1';
 	var curFreq = (s && s.frequency) ? s.frequency : ((p && p.nss_freq) ? p.nss_freq : ((d && d.nss_freq) ? d.nss_freq : ''));
 	var freqList = (s && Array.isArray(s.frequencies) && s.frequencies.length) ? s.frequencies : (curFreq ? [ curFreq ] : []);
 
-	var selectFreq = E('select', {
-		'class': 'cbi-input-select',
-		'style': 'padding:4px 8px; font-size:13px; max-width:320px; width:100%;'
-	}, freqList.map(function(val) {
-		var isSel = (curFreq && (curFreq === val || curFreq.indexOf(val.split(' ')[0]) !== -1));
-		return E('option', { 'value': val, 'selected': isSel ? '' : null }, [ val ]);
-	}));
+	var freqChoices = {};
+	freqList.forEach(function(val) { freqChoices[val] = val; });
+	var freqWidget = new ui.Dropdown(curFreq, freqChoices, { sort: false, optional: false });
+	var selectFreqWrap = freqWidget.render();
+	selectFreqWrap.style.maxWidth = '320px';
+	selectFreqWrap.style.width = '100%';
 
-	var cbAutoBlock = E('input', {
-		'type': 'checkbox',
-		'class': 'cbi-checkbox',
-		'style': 'width:18px; height:18px; cursor:pointer;',
-		'checked': (s && s.auto_block !== 0) ? '' : null
+	var cbAutoBlock = new ui.Checkbox((s && s.auto_block !== 0) ? 1 : 0, {
+		value_enabled: 1,
+		value_disabled: 0
 	});
+	var cbAutoBlockEl = cbAutoBlock.render();
 
 	var table = E('table', { 'class': 'table nss-control-table' }, [
 		E('tr', { 'class': 'tr' }, [
@@ -870,7 +1035,7 @@ function renderControlCard(s, d, p, onSaved) {
 			]),
 			E('td', { 'class': 'td left' }, [
 				E('div', { 'style': 'display:flex; flex-direction:column; gap:6px;' }, [
-					selectFreq,
+					selectFreqWrap,
 					E('div', { 'style': 'font-size:11px; color:var(--text-color-medium);' }, [
 						_('当前运行时钟: ') + (npuLabel ? npuLabel + ' @ ' : '') + (curFreq || _('检测中…'))
 					])
@@ -885,21 +1050,27 @@ function renderControlCard(s, d, p, onSaved) {
 				])
 			]),
 			E('td', { 'class': 'td left' }, [
-				E('label', { 'style': 'display:inline-flex; align-items:center; gap:8px; cursor:pointer;' }, [
-					cbAutoBlock,
-					E('span', { 'style': 'font-weight:600; color:var(--success-color-high);' }, [ _('启用冲突自动规避') ])
+				E('div', { 'style': 'display:inline-flex; align-items:center; gap:8px;' }, [
+					cbAutoBlockEl,
+					E('span', {
+						'style': 'font-weight:600; color:var(--success-color-high); cursor:pointer;',
+						'click': function() {
+							var inp = cbAutoBlockEl.querySelector('input[type="checkbox"]');
+							if (inp) inp.click();
+						}
+					}, [ _('启用冲突自动规避') ])
 				])
 			])
 		])
 	]);
 
 	var btnSave = E('button', {
-		'class': 'cbi-button cbi-button-apply',
+		'class': 'btn cbi-button cbi-button-apply',
 		'style': 'margin-top:12px;',
 		'click': function(ev) {
 			ev.preventDefault();
-			var freq = selectFreq.value;
-			var auto_block = cbAutoBlock.checked ? 1 : 0;
+			var freq = freqWidget.getValue() || curFreq;
+			var auto_block = cbAutoBlock.isChecked() ? 1 : 0;
 
 			ui.showModal(_('正在保存 NSS 配置…'), [
 				E('p', { 'class': 'spinning' }, [ _('正在写入配置并对齐时钟…') ])
@@ -964,16 +1135,33 @@ function fetchPortStats(portsData) {
 }
 
 var PORT_COLS = [
-	{ key: 'port',     width: '80px',  title: 'Port' },
-	{ key: 'speed',    width: '86px',  title: 'Speed' },
-	{ key: 'hwRatio',  width: '165px', title: 'HW %' },
-	{ key: 'hwPkts',   width: '140px', title: 'HW Pkts' },
-	{ key: 'hostPkts', width: '140px', title: 'Host Pkts' },
-	{ key: 'rxTx',     width: '155px', title: 'RX / TX' }
+	{ key: 'port',     width: '72px',  title: 'Port' },
+	{ key: 'speed',    width: '74px',  title: 'Speed' },
+	{ key: 'hwRatio',  width: '155px', title: 'HW %' },
+	{ key: 'hwPkts',   width: '96px',  title: 'HW Pkts',   hint: _('硬件直通包量 (K=千 / M=百万 / B=十亿)') },
+	{ key: 'hostPkts', width: '96px',  title: 'Host Pkts', hint: _('Host 路径包量 (K=千 / M=百万 / B=十亿)') },
+	{ key: 'rxTx',     width: '150px', title: 'RX / TX' }
 ];
 
+function portSortRank(name) {
+	var s = String(name || '').toLowerCase();
+	if (s.indexOf('wan') === 0) return [0, 0, s];
+	var m = s.match(/^([a-z]+)(\d+)$/);
+	if (m) {
+		var grp = (m[1] === 'eth') ? 1 : (m[1] === 'lan') ? 2 : 3;
+		return [grp, parseInt(m[2], 10), s];
+	}
+	return [4, 0, s];
+}
+
 function renderPortsCard(d, onRefreshToggle) {
-	var ports = d.ports || [];
+	var ports = (d.ports || []).slice().sort(function(a, b) {
+		var ra = portSortRank(a.netdev || ('eth' + a.ifnum));
+		var rb = portSortRank(b.netdev || ('eth' + b.ifnum));
+		if (ra[0] !== rb[0]) return ra[0] - rb[0];
+		if (ra[1] !== rb[1]) return ra[1] - rb[1];
+		return ra[2].localeCompare(rb[2]);
+	});
 
 	var table = DataTable.create({
 		wrapId: 'ports-scroll-wrap',
@@ -991,22 +1179,23 @@ function renderPortsCard(d, onRefreshToggle) {
 			var offloaded = (parseInt(p.tx_offloaded || 0) + parseInt(p.rx_offloaded || 0));
 			var hostPkts = (parseInt(p.tx_host_pkts || 0) + parseInt(p.rx_host_pkts || 0));
 			var isUp = (p.started === 1 && !p.link_down);
-			var speedText = p.speed || (isUp ? _('已连接') : _('未连接'));
-			var speedCls = isUp ? 'badge-success' : 'badge-neutral';
+			var netdev = p.netdev || ('eth' + p.ifnum);
+			var trackTip = isUp
+				? (netdev + ' 硬件直通 ' + offloaded.toLocaleString() + ' pkts · Host 路径 ' + hostPkts.toLocaleString() + ' pkts · 直通率 ' + hwRatio.toFixed(1) + '%')
+				: (netdev + ' 无物理载波');
 
-			return E('tr', { 'class': 'tr', 'data-key': p.netdev || ('eth' + p.ifnum) }, [
-				E('td', { 'class': 'td' }, [ E('strong', {}, [ p.netdev || ('eth' + p.ifnum) ]) ]),
-				E('td', { 'class': 'td' }, [
-					E('span', { 'class': 'badge ' + speedCls + ' badge-tile-64' }, [ speedText ])
-				]),
+			var offloadCls = !isUp ? '' : (hwRatio >= 60 ? 'is-ok' : hwRatio >= 30 ? '' : 'is-warn');
+
+			return E('tr', { 'class': 'tr', 'data-key': netdev }, [
+				E('td', { 'class': 'td' }, [ E('strong', {}, [ netdev ]) ]),
+				E('td', { 'class': 'td' }, [ chips.portLinkBadge(netdev, isUp, p.speed, p.ifnum) ]),
 				E('td', { 'class': 'td nss-num-cell' }, [
-					E('div', { 'style': 'display:flex; align-items:center; gap:6px;' }, [
-						E('div', { 'style': 'width:100px; flex-shrink:0;' }, [ progressbar(hwRatio, 100, null, 'offload') ]),
-						E('span', { 'style': 'font-size:11px; font-weight:bold; width:40px; text-align:right;' }, [ hwRatio + '%' ])
+					E('div', { 'class': 'nss-port-bar-wrap', 'title': trackTip }, [
+						chips.gpuTrack(hwRatio, { cls: offloadCls, label: hwRatio.toFixed(1) + '%' })
 					])
 				]),
-				E('td', { 'class': 'td nss-num-cell' }, [ offloaded.toLocaleString() + ' pkts' ]),
-				E('td', { 'class': 'td nss-num-cell' }, [ hostPkts.toLocaleString() + ' pkts' ]),
+				E('td', { 'class': 'td nss-num-cell', 'title': offloaded.toLocaleString() + ' pkts' }, [ chips.fmtCompactCount(offloaded) ]),
+				E('td', { 'class': 'td nss-num-cell', 'title': hostPkts.toLocaleString() + ' pkts' }, [ chips.fmtCompactCount(hostPkts) ]),
 				E('td', { 'class': 'td nss-num-cell' }, [
 					String.format('%1024.1mB', (p.rx_bytes || 0)) + ' / ' + String.format('%1024.1mB', (p.tx_bytes || 0))
 				])
@@ -1016,14 +1205,15 @@ function renderPortsCard(d, onRefreshToggle) {
 
 	table.update(ports);
 
-	var moduleBox = E('div', { 'class': 'cbi-section' }, [
-		E('div', { 'class': 'cbi-section-node' }, [ table.node ])
-	]);
+	var moduleBox = E('div', { 'class': 'cbi-section' });
+	var dual = attachDualScroll(moduleBox, 'ports-scroll-wrap');
+	moduleBox.appendChild(dual.proxy);
+	moduleBox.appendChild(E('div', { 'class': 'cbi-section-node' }, [ table.node ]));
 
 	return E('div', {}, [
 		moduleBox,
 		E('div', { 'class': 'cbi-map-descr', 'style': 'font-size:12px; color:var(--text-color-medium); margin-top:6px;' }, [
-			_('说明: “HW Pkts”代表由芯片固件硬件线速转发的数据包；“Host Pkts”代表建链首包握手、广播发现或路由器本机流量；HW % 接近 100% 表明硬件卸载完全生效。鼠标移入表格区域冻结行序。')
+			_('说明: “HW Pkts”代表硬件线速转发包量，“Host Pkts”代表主机路径/握手包量；计数单位 K=千包、M=百万包、B=十亿包（悬停数值看精确包数）。鼠标移入表格区域冻结行序。')
 		])
 	]);
 }
@@ -1637,7 +1827,7 @@ function renderClientRow(c) {
 		E('td', { 'class': 'td', 'data-col': 'client' }, [ renderClientCell(c, c.key) ]),
 		E('td', { 'class': 'td nss-num-cell', 'data-col': 'rate' }, [ renderClientRateContent(c) ]),
 		E('td', { 'class': 'td nss-num-cell', 'data-col': 'conns' }, [ c.flowCount + ' ' + _('条连接') ]),
-		E('td', { 'class': 'td nss-num-cell', 'data-col': 'pkts' }, [ c.totalPkts.toLocaleString() + ' pkts' ]),
+		E('td', { 'class': 'td nss-num-cell', 'data-col': 'pkts', 'title': c.totalPkts.toLocaleString() + ' pkts' }, [ chips.fmtCompactCount(c.totalPkts) ]),
 		E('td', { 'class': 'td nss-num-cell', 'data-col': 'bytes' }, [ String.format('%1024.1mB', c.totalBytes) ]),
 		E('td', { 'class': 'td', 'data-col': 'protos' }, [
 			E('div', { 'style': 'display:inline-flex; gap:4px; flex-wrap:wrap;' }, protoBadges)
@@ -1712,7 +1902,7 @@ function renderFlowRow(f, hostnames, ipToDevice) {
 		]),
 		E('td', { 'class': 'td', 'data-col': 'dscp' }, [ dscpEl ]),
 		E('td', { 'class': 'td nss-num-cell', 'data-col': 'rate' }, renderFlowRateContent(f)),
-		E('td', { 'class': 'td nss-num-cell', 'data-col': 'pkts' }, [ (f.pkts || 0).toLocaleString() + ' pkts' ]),
+		E('td', { 'class': 'td nss-num-cell', 'data-col': 'pkts', 'title': (f.pkts || 0).toLocaleString() + ' pkts' }, [ chips.fmtCompactCount(f.pkts || 0) ]),
 		E('td', { 'class': 'td nss-num-cell', 'data-col': 'bytes' }, [ String.format('%1024.1mB', f.bytes || 0) ])
 	]);
 }
@@ -1770,7 +1960,10 @@ function patchClientRow(row, c) {
 	if (connsTd) connsTd.textContent = c.flowCount + ' ' + _('条连接');
 
 	var pktsTd = row.querySelector('[data-col="pkts"]');
-	if (pktsTd) pktsTd.textContent = c.totalPkts.toLocaleString() + ' pkts';
+	if (pktsTd) {
+		pktsTd.textContent = chips.fmtCompactCount(c.totalPkts);
+		pktsTd.title = c.totalPkts.toLocaleString() + ' pkts';
+	}
 
 	var bytesTd = row.querySelector('[data-col="bytes"]');
 	if (bytesTd) bytesTd.textContent = String.format('%1024.1mB', c.totalBytes);
@@ -1800,7 +1993,10 @@ function patchFlowRow(row, f) {
 	if (protoTd) dom.content(protoTd, [ renderFlowProtoContent(f) ]);
 
 	var pktsTd = row.querySelector('[data-col="pkts"]');
-	if (pktsTd) pktsTd.textContent = (f.pkts || 0).toLocaleString() + ' pkts';
+	if (pktsTd) {
+		pktsTd.textContent = chips.fmtCompactCount(f.pkts || 0);
+		pktsTd.title = (f.pkts || 0).toLocaleString() + ' pkts';
+	}
 
 	var bytesTd = row.querySelector('[data-col="bytes"]');
 	if (bytesTd) bytesTd.textContent = String.format('%1024.1mB', f.bytes || 0);
@@ -1837,7 +2033,7 @@ function flowsSummaryPairs(processed) {
 		[ 'flows-proto-dist', 'TCP ' + processed.tcpCount + ' / UDP ' + processed.udpCount, 'font-weight:600;' ],
 		[ 'flows-stack-dist', 'v4 ' + processed.v4Count + ' / v6 ' + processed.v6Count, 'font-weight:600;' ],
 		[ 'flows-active-clients', clientSummary, 'font-weight:600;' ],
-		[ 'flows-total-pkts-bytes', processed.totalPkts.toLocaleString() + ' pkts (' + String.format('%1024.1mB', processed.totalBytes) + ')', '' ]
+		[ 'flows-total-pkts-bytes', chips.fmtCompactCount(processed.totalPkts) + ' (' + String.format('%1024.1mB', processed.totalBytes) + ')', '' ]
 	];
 }
 
@@ -2006,45 +2202,21 @@ function renderFlowsCard(d, onSubTabSwitch, hostHints, onRefreshToggle, onProbeT
 		])
 	]);
 
-	var scrollProxyInner = E('div', { 'style': 'width: ' + (flowSubTab === 'clients' ? '740px' : '820px') + '; height: 1px;' });
-	var scrollProxy = E('div', { 'class': 'nss-scroll-proxy' }, [ scrollProxyInner ]);
-
-	var scrollSyncLock = false;
-
-	var mainSection = E('div', { 'class': 'cbi-section' }, [
-		isInstalled ? E('div', { 'class': 'cbi-section-node', 'style': 'margin-bottom: 8px;' }, [
+	var mainSection = E('div', { 'class': 'cbi-section' });
+	var dual = attachDualScroll(mainSection, 'flows-scroll-wrap');
+	if (isInstalled) {
+		mainSection.appendChild(E('div', { 'class': 'cbi-section-node', 'style': 'margin-bottom: 8px;' }, [
 			renderFlowsSummaryTable(processed)
-		]) : E('div'),
-			isInstalled ? subTabMenu : E('div'),
-			isInstalled ? noticeBanner : E('div'),
-			isInstalled ? scrollProxy : E('div'),
-			E('div', { 'class': 'cbi-section-node' }, [ tableBody ])
-		]);
+		]));
+		mainSection.appendChild(subTabMenu);
+		mainSection.appendChild(noticeBanner);
+		mainSection.appendChild(dual.proxy);
+	}
+	mainSection.appendChild(E('div', { 'class': 'cbi-section-node' }, [ tableBody ]));
+	mainSection._clientTable = clientTable;
+	mainSection._flowTable = flowTable;
 
-		mainSection._clientTable = clientTable;
-		mainSection._flowTable = flowTable;
-
-		scrollProxy.addEventListener('scroll', function() {
-			if (scrollSyncLock) return;
-			scrollSyncLock = true;
-			var wrap = mainSection.querySelector('#flows-scroll-wrap');
-			if (wrap) wrap.scrollLeft = scrollProxy.scrollLeft;
-			scrollSyncLock = false;
-		}, { passive: true });
-
-		setTimeout(function() {
-			var wrap = mainSection.querySelector('#flows-scroll-wrap');
-			if (wrap) {
-				wrap.addEventListener('scroll', function() {
-					if (scrollSyncLock) return;
-					scrollSyncLock = true;
-					scrollProxy.scrollLeft = wrap.scrollLeft;
-					scrollSyncLock = false;
-				}, { passive: true });
-			}
-		}, 0);
-
-		return mainSection;
+	return mainSection;
 }
 
 function updateFlowsTable(subCardContainer, flowsData, hostHintsData, onSubTabSwitch) {
@@ -2105,17 +2277,18 @@ function renderAuditRankBars(topClients, grandTotal) {
 	];
 
 	return E('div', { 'class': 'nss-audit-rank-box' }, topClients.map(function(c, idx) {
-		var pct = grandTotal > 0 ? (c.total / grandTotal * 100) : 0;
-		var pctStr = pct.toFixed(1) + '%';
+		var ratio = grandTotal > 0 ? (c.total / grandTotal) : 0;
+		var pctStr = (ratio * 100).toFixed(1) + '%';
 		var bytesStr = String.format('%1024.1mB', c.total);
 		var label = c.hostName || c.mac || '-';
+		var rowTip = label + ' (' + (c.mac || '-') + ') · 下行: ' + String.format('%1024.1mB', c.rx || 0) + ' · 上行: ' + String.format('%1024.1mB', c.tx || 0) + ' · 累计: ' + bytesStr + ' (占比 ' + pctStr + ') · 会话: ' + (c.conns || 0).toLocaleString();
 
-		return E('div', { 'class': 'nss-rank-row' }, [
-			E('span', { 'class': 'nss-rank-name', 'title': c.mac || label }, [ label ]),
+		return E('div', { 'class': 'nss-rank-row', 'title': rowTip }, [
+			E('span', { 'class': 'nss-rank-name' }, [ label ]),
 			E('div', { 'class': 'nss-bar nss-rank-bar' }, [
 				E('div', {
-					'class': 'nss-bar-fill',
-					'style': 'width:' + pct.toFixed(1) + '%; background:' + colors[idx] + ';'
+					'class': 'nss-gpu-fill',
+					'style': 'transform:scaleX(' + ratio.toFixed(3) + '); background:' + colors[idx] + ';'
 				})
 			]),
 			E('span', { 'class': 'nss-rank-val' }, [ bytesStr + ' (' + pctStr + ')' ])
@@ -2282,8 +2455,8 @@ function renderAuditCard(auditData, hostHintsData, onRefreshToggle, onSortSwitch
 						E('td', { 'class': 'td left', 'style': 'width:25%; font-weight:600;' }, [ _('追踪会话总数') ]),
 						E('td', { 'id': 'audit-total-conns', 'class': 'td left nss-num-cell', 'style': 'width:25%;' }, [ parsed.totalConns.toLocaleString() + ' ' + _('条会话') ]),
 						E('td', { 'class': 'td left', 'style': 'width:25%; font-weight:600;' }, [ _('统计引擎') ]),
-						E('td', { 'class': 'td left', 'style': 'width:25%;' }, [
-							badge('badge-info', 'nlbwmon (tmpfs 内存级零磨损)')
+						E('td', { 'class': 'td left nss-mono', 'style': 'width:25%; color:var(--text-color-medium);', 'title': _('nlbwmon 内存驻留数据库 (-Z)，无闪存擦写开销') }, [
+							'nlbwmon -g mac (tmpfs)'
 						])
 					])
 				])
@@ -2297,12 +2470,13 @@ function renderAuditCard(auditData, hostHintsData, onRefreshToggle, onSortSwitch
 		])
 	]) : E('div');
 
-	var tableSec = E('div', { 'class': 'cbi-section', 'id': 'audit-table-sec' }, [
-		E('div', { 'class': 'cbi-section-node' }, [ auditTable.node ]),
-		E('div', { 'class': 'cbi-map-descr', 'style': 'font-size:12px; color:var(--text-color-medium); margin-top:6px;' }, [
-			_('说明: 流量档案数据直接映射自 nlbwmon 内存驻留数据库 (-Z)，无闪存擦写开销；点击设备单元格可展开对应终端的多网卡与地址池。')
-		])
-	]);
+	var tableSec = E('div', { 'class': 'cbi-section', 'id': 'audit-table-sec' });
+	var dualAudit = attachDualScroll(tableSec, 'audit-scroll-wrap');
+	tableSec.appendChild(dualAudit.proxy);
+	tableSec.appendChild(E('div', { 'class': 'cbi-section-node' }, [ auditTable.node ]));
+	tableSec.appendChild(E('div', { 'class': 'cbi-map-descr', 'style': 'font-size:12px; color:var(--text-color-medium); margin-top:6px;' }, [
+		_('说明: 流量档案数据直接映射自 nlbwmon 内存驻留数据库 (-Z)，无闪存擦写开销；点击设备单元格可展开对应终端的多网卡与地址池。')
+	]));
 	tableSec._auditTable = auditTable;
 
 	return E('div', {}, [ summarySec, chartSec, tableSec ]);
@@ -2444,18 +2618,27 @@ function renderIrqsCard(d, onRefreshToggle) {
 		}
 	});
 
-	var zeroToggle = E('label', {
-		'style': 'display:inline-flex; align-items:center; gap:5px; font-size:12px; cursor:pointer; user-select:none;'
+	var cbHideZero = new ui.Checkbox(irqHideZero ? 1 : 0, {
+		value_enabled: 1,
+		value_disabled: 0
+	});
+	var cbHideZeroEl = cbHideZero.render();
+	cbHideZeroEl.addEventListener('change', function() {
+		irqHideZero = cbHideZero.isChecked();
+		renderIrqTable();
+	});
+
+	var zeroToggle = E('span', {
+		'style': 'display:inline-flex; align-items:center; gap:5px; font-size:12px; user-select:none;'
 	}, [
-		E('input', {
-			'type': 'checkbox',
-			'checked': irqHideZero ? 'checked' : null,
-			'change': function() {
-				irqHideZero = !!this.checked;
-				renderIrqTable();
+		cbHideZeroEl,
+		E('span', {
+			'style': 'cursor:pointer;',
+			'click': function() {
+				var inp = cbHideZeroEl.querySelector('input[type="checkbox"]');
+				if (inp) inp.click();
 			}
-		}),
-		_('隐藏零计数')
+		}, [ _('隐藏零计数') ])
 	]);
 
 	var toolbar = E('div', {
@@ -2486,10 +2669,10 @@ function renderIrqsCard(d, onRefreshToggle) {
 	cols.push({ key: 'total', width: '130px', title: _('总计 / 速率'), num: true, get: function(r) { return r.total; } });
 
 	var catBadgeMap = {
-		nss:  { cls: 'badge-success', text: 'NSS' },
-		edma: { cls: 'badge-info',    text: 'EDMA' },
-		wifi: { cls: 'badge-warning', text: 'Wi-Fi' },
-		sys:  { cls: 'badge-neutral', text: _('系统') }
+		nss:  { cls: 'badge-success', text: 'NSS',    title: _('NSS NPU 核心队列与 N2H 交互中断') },
+		edma: { cls: 'badge-info',    text: 'EDMA',   title: _('PPE / EDMA 物理网卡收发描述符中断') },
+		wifi: { cls: 'badge-warning', text: 'Wi-Fi',  title: _('ath11k / WCSS 无线射频硬件中断') },
+		sys:  { cls: 'badge-neutral', text: _('系统'), title: _('ARM 架构定时器与核间调度 IPI 中断') }
 	};
 
 	function renderIrqTable() {
@@ -2528,7 +2711,7 @@ function renderIrqsCard(d, onRefreshToggle) {
 						E('code', { 'style': 'font-size:11px; font-weight:600;' }, [ r.irq ])
 					]),
 					E('td', { 'class': 'td' }, [
-						E('span', { 'class': 'badge ' + b.cls + ' badge-tile-64' }, [ b.text ])
+						E('span', { 'class': 'badge ' + b.cls + ' badge-tile-64', 'title': b.title }, [ b.text ])
 					]),
 					E('td', { 'class': 'td' }, [
 						E('div', { 'style': 'font-weight:600; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;', 'title': r.name }, [ r.name ]),
@@ -2539,14 +2722,16 @@ function renderIrqsCard(d, onRefreshToggle) {
 					var v = Number(r.perCpu[i] || 0);
 					cells.push(E('td', {
 						'class': 'td nss-num-cell',
-						'style': v > 0 ? 'font-weight:600;' : 'color:var(--text-color-medium);'
-					}, [ v.toLocaleString() ]));
+						'style': v > 0 ? 'font-weight:600;' : 'color:var(--text-color-medium);',
+						'title': v.toLocaleString() + ' 次'
+					}, [ chips.fmtCompactCount(v) ]));
 				}
-				cells.push(E('td', { 'class': 'td nss-num-cell' }, [
-					E('span', { 'style': 'font-weight:600;' }, [ r.total.toLocaleString() ]),
+				cells.push(E('td', { 'class': 'td nss-num-cell', 'title': r.total.toLocaleString() + ' 次' }, [
+					E('span', { 'style': 'font-weight:600;' }, [ chips.fmtCompactCount(r.total) ]),
 					r.rate > 0 ? E('span', {
-						'class': 'badge badge-info',
-						'style': 'margin-left:6px; font-size:10px; padding:0 4px;'
+						'class': 'nss-mono',
+						'style': 'margin-left:6px; font-size:11px; font-weight:600; color:var(--primary-color-high);',
+						'title': _('实时差分中断速率：约每秒触发 %d 次').format(r.rate)
 					}, [ '+' + r.rate + '/s' ]) : ''
 				]));
 
@@ -2560,14 +2745,17 @@ function renderIrqsCard(d, onRefreshToggle) {
 
 	renderIrqTable();
 
+	var irqSec = E('div', { 'class': 'cbi-section' });
+	var dualIrq = attachDualScroll(irqSec, 'irqs-scroll-wrap');
+	irqSec.appendChild(dualIrq.proxy);
+	irqSec.appendChild(E('div', { 'class': 'cbi-section-node' }, [ tableMount ]));
+
 	return E('div', {}, [
 		subTabMenu,
 		toolbar,
-		E('div', { 'class': 'cbi-section' }, [
-			E('div', { 'class': 'cbi-section-node' }, [ tableMount ])
-		]),
+		irqSec,
 		E('div', { 'class': 'cbi-map-descr', 'style': 'font-size:12px; color:var(--text-color-medium); margin-top:6px;' }, [
-			_('说明: 默认按「NSS 核心 → EDMA/PPE → Wi-Fi/WCSS → 系统/IPI」优先级置顶展示，可直观验证 nss_queue0..3 与 Core 0 N2H 中断核亲和力（无需 irqbalance）。鼠标移入表格区域冻结刷新。')
+			_('说明: 默认按「NSS 核心 → EDMA/PPE → Wi-Fi/WCSS → 系统/IPI」优先级置顶展示，可直观验证 nss_queue0..3 与 Core 0 N2H 中断核亲和力（无需 irqbalance）。计数单位 K=千次、M=百万次、B=十亿次（悬停看精确次数）；鼠标移入表格区域冻结刷新。')
 		])
 	]);
 }
@@ -2746,13 +2934,6 @@ return view.extend({
 					}
 				},
 				{
-					id: 'control',
-					label: _('运行设置'),
-					render: function() {
-						dom.content(subCardContainer, renderControlCard(settingsData, metricsData, p, renderSticky));
-					}
-				},
-				{
 					id: 'ports',
 					label: _('端口线速'),
 					render: function() {
@@ -2816,6 +2997,13 @@ return view.extend({
 						} else {
 							renderAuditCardInto();
 						}
+					}
+				},
+				{
+					id: 'control',
+					label: _('运行设置'),
+					render: function() {
+						dom.content(subCardContainer, renderControlCard(settingsData, metricsData, p, renderSticky));
 					}
 				}
 			];
@@ -2891,7 +3079,9 @@ return view.extend({
 					dom.content(conflictContainer, renderConflictBanner(metricsData));
 
 					if (activeTab === 'status') {
-						dom.content(subCardContainer, renderStatusCard(metricsData, p));
+						util.preserveScroll('#status-scroll-wrap', subCardContainer, function() {
+							dom.content(subCardContainer, renderStatusCard(metricsData, p));
+						});
 					} else if (activeTab === 'ports' && res[1]) {
 						return fetchPortStats(res[1]).then(function(pData) {
 							portsData = pData;

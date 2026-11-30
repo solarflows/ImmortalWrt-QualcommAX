@@ -14,7 +14,7 @@ var lastRadioTemps = {};
 var RADIO_TEMP_TTL = 3;
 
 function row(label, value, hint) {
-	var tdAttrs = { 'class': 'td left nss-ov-label', 'width': '33%' };
+	var tdAttrs = { 'class': 'td left nss-ov-label' };
 	if (hint) tdAttrs.title = hint;
 
 	return E('tr', { 'class': 'tr' }, [
@@ -57,157 +57,109 @@ return baseclass.extend({
 			])
 		]);
 
-		// 2. 模块状态 (固定 3 列 x 3 行网格占位，高度绝对锁死)
 		var mods = d.modules || {};
-		var chipOpts = { tile: 'badge-tile-102' };
-		var wifiChip = (d.wifi_offload === 1)
-			? chips.moduleChip('Wi-Fi', 2, _('已加速'), _('ath11k wifili 硬件加速已就绪 (802.11s Mesh 支持)'), chipOpts)
-			: chips.moduleChip('Wi-Fi', 0, _('主机模式'), _('无线数据流未经 NSS 卸载'), chipOpts);
+		var modulesView = chips.kmodGrid(d, mods);
 
-		var sqmChip;
-		if (d.sqm === 2) {
-			sqmChip = chips.moduleChip('SQM', 2, _('硬件队列'), _('NSS 硬件队列加速运行中 (CAKE/FQ-CoDel 硬件调度)'), chipOpts);
-		} else if (d.sqm === 1) {
-			sqmChip = chips.moduleChip('SQM', 1, _('主机队列'), _('主机软件队列整形运行中'), chipOpts);
-		} else if (d.sqm === 0) {
-			sqmChip = chips.moduleChip('SQM', 0, _('未启用'), _('未启用 (已配置备用)'), chipOpts);
-		} else {
-			sqmChip = chips.moduleChip('SQM', 0, _('未安装'), _('未安装 sqm-scripts'), chipOpts);
-		}
-
-		var modulesView = E('div', { 'style': 'display:inline-grid; grid-template-columns:repeat(3, 102px); grid-template-rows:repeat(3, 22px); gap:6px; min-height:78px;' }, [
-			chips.moduleChip('Bridge', mods.bridge, null, null, chipOpts),
-			chips.moduleChip('VLAN', mods.vlan, null, null, chipOpts),
-			chips.moduleChip('PPPoE', mods.pppoe, null, null, chipOpts),
-			wifiChip,
-			chips.moduleChip('Qdisc', mods.qdisc, null, null, chipOpts),
-			sqmChip,
-			chips.moduleChip('EIP-197', mods.crypto, null, null, chipOpts)
-		]);
-
-		// 3. 核心计算负载 (恒定固化 3 行槽位，无数据时渲染占位条，绝对杜绝行数缺失塌陷)
-		var computeLoadElements = [];
+		// 3. 核心算力与缓冲水位（按行对齐轨道，全部统一为已用%）
+		var loadRows = [];
 		if (Array.isArray(d.cpu_ticks) && d.cpu_ticks.length >= 7) {
 			var cpu = chips.calcCpuLoad(d.cpu_ticks);
-			computeLoadElements.push(E('div', { 'style': 'display:flex; align-items:center; gap:8px; height:18px;' }, [
-				E('span', { 'style': 'min-width:48px; font-size:11px;' }, [ 'CPU:' ]),
-				E('div', { 'style': 'flex:1;' }, [
-					chips.stack({ total: cpu.total, usr: cpu.usr, sys: cpu.sys, sirq: cpu.sirq, height: 14 })
-				]),
-				E('span', { 'style': 'font-size:11px; font-weight:600; min-width:28px; text-align:right;' }, [ cpu.total.toFixed(0) + '%' ])
-			]));
-		} else {
-			computeLoadElements.push(E('div', { 'style': 'display:flex; align-items:center; gap:8px; height:18px;' }, [
-				E('span', { 'style': 'min-width:48px; font-size:11px;' }, [ 'CPU:' ]),
-				E('div', { 'style': 'flex:1;' }, [
-					chips.bar({ value: null, disabledText: _('采样中...'), height: 14 })
-				]),
-				E('span', { 'style': 'font-size:11px; font-weight:600; min-width:28px; text-align:right; color:var(--text-color-medium);' }, [ '-' ])
+			loadRows.push(E('div', {
+				'class': 'nss-load-row',
+				'title': 'Host CPU 总负载 ' + cpu.total.toFixed(1) + '% | 蓝色=用户态(' + cpu.usr.toFixed(1) + '%) · 黄色=内核态(' + cpu.sys.toFixed(1) + '%) · 红色=软中断(' + cpu.sirq.toFixed(1) + '%)'
+			}, [
+				E('span', { 'class': 'nss-load-name' }, [ 'Host CPU' ]),
+				chips.stack({ total: cpu.total, usr: cpu.usr, sys: cpu.sys, sirq: cpu.sirq }),
+				E('span', { 'class': 'nss-load-val' }, chips.cpuLegend(cpu))
 			]));
 		}
 
-		// Core 0
-		computeLoadElements.push(E('div', { 'style': 'display:flex; align-items:center; gap:8px; height:18px;' }, [
-			E('span', { 'style': 'min-width:48px; font-size:11px;' }, [ 'Core 0:' ]),
-			E('div', { 'style': 'flex:1;' }, [ chips.bar({ value: d.core0_load || 0, max: 100, height: 14 }) ]),
-			E('span', { 'style': 'font-size:11px; font-weight:600; min-width:28px; text-align:right;' }, [ (d.core0_load || 0) + '%' ])
+		var c0 = Number(d.core0_load || 0);
+		loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'NPU Core 0 算力负载: ' + c0 + '% (stats/cpu_load_ubi)' }, [
+			E('span', { 'class': 'nss-load-name' }, [ 'NPU Core 0' ]),
+			chips.gpuTrack(c0, { okDefault: 'is-ok', label: c0 + '%' })
 		]));
 
-		// Core 1
 		if (spec.isDualNpu) {
 			var isCore1Active = (d.core1_load !== null && d.core1_load !== undefined);
-			computeLoadElements.push(E('div', { 'style': 'display:flex; align-items:center; gap:8px; height:18px;' }, [
-				E('span', { 'style': 'min-width:48px; font-size:11px;' }, [ 'Core 1:' ]),
-				E('div', { 'style': 'flex:1;' }, [
-					isCore1Active ? chips.bar({ value: d.core1_load, max: 100, height: 14 }) : chips.bar({ value: null, disabledText: _('待机'), height: 14 })
-				]),
-				E('span', {
-					'style': 'font-size:11px; font-weight:600; min-width:28px; text-align:right; color:' + (isCore1Active ? 'inherit' : 'var(--text-color-medium)') + ';',
-					'title': isCore1Active ? '' : _('NPU Core 1 物理待机 (无蜂窝/IPsec服务固件)')
-				}, [
-					isCore1Active ? ((d.core1_load || 0) + '%') : _('待机')
-				])
-			]));
-		} else {
-			computeLoadElements.push(E('div', { 'style': 'display:flex; align-items:center; gap:8px; height:18px;' }, [
-				E('span', { 'style': 'min-width:48px; font-size:11px;' }, [ 'Core 1:' ]),
-				E('div', { 'style': 'flex:1;' }, [
-					chips.bar({ value: null, disabledText: _('未配备'), height: 14 })
-				]),
-				E('span', {
-					'style': 'font-size:11px; font-weight:600; min-width:28px; text-align:right; color:var(--text-color-medium);',
-					'title': _('当前芯片为单核 NPU 架构')
-				}, [ _('未配备') ])
+			var c1 = isCore1Active ? Number(d.core1_load || 0) : 0;
+			loadRows.push(E('div', {
+				'class': 'nss-load-row',
+				'title': isCore1Active ? ('NPU Core 1 算力负载: ' + c1 + '%') : _('NPU Core 1 物理待机 (无蜂窝/IPsec服务固件)')
+			}, [
+				E('span', { 'class': 'nss-load-name' }, [ 'NPU Core 1' ]),
+				chips.gpuTrack(c1, { okDefault: isCore1Active ? 'is-ok' : '', label: isCore1Active ? (c1 + '%') : _('待机') })
 			]));
 		}
 
-		var computeLoadView = E('div', { 'style': 'display:flex; flex-direction:column; gap:4px; max-width:280px; min-height:62px;' }, computeLoadElements);
+		var defTot = Number(d.pbuf_def_total || 0);
+		var defUsed = (defTot >= Number(d.pbuf_def_free || 0)) ? (defTot - Number(d.pbuf_def_free || 0)) : 0;
+		var defPct = defTot > 0 ? ((defUsed * 100) / defTot) : 0;
+		if (defTot > 0) {
+			loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'NSS N2H 常规缓冲池已用比例 (stats/n2h)' }, [
+				E('span', { 'class': 'nss-load-name' }, [ 'PBUF 常规' ]),
+				chips.gpuTrack(defPct, { label: defPct.toFixed(1) + '%' }),
+				E('span', { 'class': 'nss-load-val' }, [ defUsed + '/' + defTot ])
+			]));
+		}
 
-		// 4. 硬件遥测 (固定 3 列 x 2 行网格，全机型 3 个射频槽位固定占位，绝对杜绝折行与增删抽搐)
+		var ocmTot = Number(d.pbuf_ocm_total || 0);
+		var ocmUsed = (ocmTot >= Number(d.pbuf_ocm_free || 0)) ? (ocmTot - Number(d.pbuf_ocm_free || 0)) : 0;
+		var ocmPct = ocmTot > 0 ? ((ocmUsed * 100) / ocmTot) : 0;
+		if (ocmTot > 0) {
+			loadRows.push(E('div', { 'class': 'nss-load-row', 'title': 'NSS 片上高速缓存已用比例 (stats/n2h)' }, [
+				E('span', { 'class': 'nss-load-name' }, [ 'PBUF OCM' ]),
+				chips.gpuTrack(ocmPct, { okDefault: 'is-ok', label: ocmPct.toFixed(1) + '%' }),
+				E('span', { 'class': 'nss-load-val' }, [ ocmUsed + '/' + ocmTot ])
+			]));
+		}
+
+		var computeLoadView = E('div', { 'class': 'nss-load-list' }, loadRows);
+
+		// 4. 流表与计数（4 列等宽键值矩阵）
+		var rateBps = chips.sampleMetricsRate(d.nss_bytes);
+		var rateStr = (rateBps >= 1e6) ? ((rateBps / 1e6).toFixed(1) + ' Mbps')
+			: (rateBps >= 1e3) ? ((rateBps / 1e3).toFixed(1) + ' Kbps')
+			: (Math.round(rateBps) + ' bps');
+		var qDrops = Number(d.queue_drops || 0);
+		var aErrs = Number(d.alloc_errors || 0);
+		var flowKvView = chips.kvGrid([
+			{ k: '实时吞吐', v: rateStr, color: 'var(--primary-color-high)', hint: 'NSS 硬件转发实时吞吐速率' },
+			{ k: 'ECM 并发', v: spec.conns.toLocaleString() + ' 流', hint: '高通 ECM 硬件加速活跃流表总量' },
+			{ k: '双栈分布', v: (d.ecm_v4 || 0) + ' / ' + (d.ecm_v6 || 0), hint: 'IPv4 / IPv6 硬件加速流数' },
+			{ k: 'PPE 硬表', v: 'v4:' + (d.ppe_v4_flows || 0) + ' / v6:' + (d.ppe_v6_flows || 0), hint: 'PPE + NSS 联合硬件转发表项数' },
+			{ k: 'TCP / UDP', v: (d.ecm_tcp || 0) + ' / ' + (d.ecm_udp || 0), hint: '传输层 TCP / UDP 活跃连接分布' },
+			{ k: 'Hash 命中', v: chips.fmtCompactCount(d.ipv4_hits) + '/' + chips.fmtCompactCount(d.ipv6_hits), hint: 'NSS IPv4 / IPv6 Hash 累计命中包数' },
+			{ k: '队列丢包', v: qDrops.toLocaleString(), color: qDrops > 0 ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: 'NSS 硬件队列异常丢包数' },
+			{ k: '缓冲错',   v: aErrs.toLocaleString(), color: aErrs > 0 ? 'var(--error-color-high)' : 'var(--success-color-high)', hint: 'NBUF 缓冲池内存分配异常计数' }
+		], 4);
+
+		// 5. 硬件结温（旧版紧凑小徽章 + TTL 防抖缓存）
 		var cpuTempNum = parseFloat(d.cpu_temp) || 0;
-		var cpuChip = chips.tempBadge('CPU', cpuTempNum, Object.assign({}, chipOpts, {
-			disabledText: _('待机')
-		}));
-
-		var ecmTotalChip = E('span', {
-			'class': 'badge badge-info badge-tile-102',
-			'title': _('当前经由高通增强连接管理器 (ECM) 卸载的硬件并发流总数')
-		}, [
-			E('span', { 'class': 'badge-dot' }),
-			E('strong', {}, [ 'ECM:' ]),
-			' ' + spec.conns.toLocaleString() + ' ' + _('流')
-		]);
-
-		var ecmDistChip = E('span', {
-			'class': 'badge badge-neutral badge-tile-102',
-			'title': 'IPv4: ' + (d.ecm_v4 || 0) + ' • IPv6: ' + (d.ecm_v6 || 0)
-		}, [
-			E('strong', {}, [ 'v4/v6:' ]),
-			' ' + (d.ecm_v4 || 0) + '/' + (d.ecm_v6 || 0)
-		]);
-
-		// 射频 3 槽位绝对固定：phy0 / phy1 / phy2
 		var radios = Array.isArray(d.radios) ? d.radios : [];
-		var radioSlots = [];
-		for (var s = 0; s < 3; s++) {
-			var r = radios[s];
-			if (r && r.id) {
-				var rId = r.id;
-				var rawT = parseFloat(r.temp) || 0;
-				if (rawT > 0) {
-					lastRadioTemps[rId] = { temp: rawT, miss: 0 };
-					radioSlots.push(chips.tempBadge(rId, rawT, chipOpts));
-				} else {
-					var cached = lastRadioTemps[rId];
-					if (cached && cached.miss < RADIO_TEMP_TTL) {
-						cached.miss++;
-						radioSlots.push(chips.tempBadge(rId, cached.temp, chipOpts));
-					} else {
-						radioSlots.push(chips.tempBadge(rId, 0, Object.assign({}, chipOpts, {
-							disabledText: _('待机'),
-							disabledTitle: rId + ': ' + _('射频硬件已就绪，当前处于待机或省电休眠')
-						})));
-					}
-				}
+		var stabilizedRadios = [];
+		radios.forEach(function(r) {
+			if (!r || !r.id) return;
+			var rId = r.id;
+			var rawT = parseFloat(r.temp) || 0;
+			var dispT = 0;
+			if (rawT > 0) {
+				lastRadioTemps[rId] = { temp: rawT, miss: 0 };
+				dispT = rawT;
 			} else {
-				var slotName = 'phy' + s;
-				radioSlots.push(chips.tempBadge(slotName, 0, Object.assign({}, chipOpts, {
-					disabledText: _('未配备'),
-					disabledTitle: slotName + ': ' + _('当前机型物理未配备该射频模块')
-				})));
+				var cached = lastRadioTemps[rId];
+				if (cached && cached.miss < RADIO_TEMP_TTL) {
+					cached.miss++;
+					dispT = cached.temp;
+				}
 			}
-		}
-
-		var telemetryView = E('div', {
-			'style': 'display:inline-grid; grid-template-columns:repeat(3, 102px); grid-template-rows:repeat(2, 22px); gap:6px; min-height:50px;'
-		}, [
-			cpuChip, ecmTotalChip, ecmDistChip,
-			radioSlots[0], radioSlots[1], radioSlots[2]
-		]);
+			stabilizedRadios.push({ id: rId, temp: dispT });
+		});
+		var tempView = chips.tempGrid(cpuTempNum, stabilizedRadios);
 
 		return E('div', {
-			'class': 'nss-status-card',
-			'style': 'min-height:285px; contain:layout style; box-sizing:border-box;'
+			'class': 'nss-status-card nss-dashboard-spa',
+			'style': 'contain:layout style; box-sizing:border-box;'
 		}, [
 			E('style', {}, [ cssText ]),
 			E('table', {
@@ -216,9 +168,10 @@ return baseclass.extend({
 				'style': 'width:100%; margin:0;'
 			}, [
 				row(_('协处理器'), specView, _('高通网络子系统 (NSS) 硬件卸载协处理器，内置独立双核/单核与硬件转发管线，微码执行物理层线速转发')),
-				row(_('模块状态'), modulesView, _('底层驱动与加速子系统卸载状态：Bridge(桥接)、PPPoE(拨号)、Wi-Fi(无线通道)、SQM(队列整形)、VLAN(虚网)、Qdisc(流量控制)、EIP-197(硬件加解密)')),
-				row(_('核心负载'), computeLoadView, _('Linux 主机通用处理器 (usr/sys/sirq) 与 NSS 硬件协处理器独立运算负载')),
-				row(_('硬件遥测'), telemetryView, _('当前经由高通增强连接管理器 (ECM) 卸载到硬件层线速转发的活跃流数与芯片温度监测'))
+				row(_('kmod 模块'), modulesView, _('绿色=运行 蓝色=待命 灰色=未启用 红色=冲突；悬停徽章看详情')),
+				row(_('算力与缓冲'), computeLoadView, _('Linux 主机通用处理器 (usr/sys/sirq) 与 NSS 协处理器算力、PBUF 缓冲已用比例')),
+				row(_('流表与计数'), flowKvView, _('NSS 硬件吞吐、ECM 并发流、PPE 转发表及队列统计')),
+				row(_('硬件结温'), tempView, _('SoC 芯片结温与无线射频前端芯片温度 (thermal_zone0 / ath11k hwmon)'))
 			])
 		]);
 	}

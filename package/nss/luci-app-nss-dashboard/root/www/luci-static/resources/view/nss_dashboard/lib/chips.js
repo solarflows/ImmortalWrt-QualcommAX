@@ -83,6 +83,33 @@ return baseclass.extend({
 		}, children);
 	},
 
+	tempBadgeCls: function(temp) {
+		var t = parseFloat(temp) || 0;
+		if (t <= 0) return 'badge-neutral';
+		return (t >= 75) ? 'badge-danger' : (t >= 60) ? 'badge-warning' : 'badge-success';
+	},
+
+	tempColorVar: function(temp) {
+		var t = parseFloat(temp) || 0;
+		if (t <= 0) return 'var(--text-color-medium)';
+		return (t >= 75) ? 'var(--error-color-high)' : (t >= 60) ? 'var(--warn-color-high)' : 'var(--success-color-high)';
+	},
+
+	loadFillCls: function(pct, okDefault) {
+		var vn = parseFloat(pct) || 0;
+		if (vn >= 90) return 'is-danger';
+		if (vn >= 70) return 'is-warn';
+		return okDefault || '';
+	},
+
+	fmtCompactCount: function(n) {
+		n = Number(n || 0);
+		if (n >= 1000000000) return (n / 1000000000).toFixed(2) + 'B';
+		if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+		if (n >= 10000) return (n / 1000).toFixed(1) + 'K';
+		return n.toLocaleString();
+	},
+
 	tempBadge: function(label, temp, opts) {
 		var t = parseFloat(temp) || 0;
 		var tileCls = (opts && opts.tile) ? (' ' + opts.tile) : '';
@@ -95,46 +122,159 @@ return baseclass.extend({
 				'style': style,
 				'title': (opts && opts.disabledTitle) ? opts.disabledTitle : (label + ': ' + disText)
 			}, [
+				E('span', { 'class': 'badge-dot' }),
 				E('strong', {}, [ label + ':' ]),
 				' ' + disText
 			]);
 		}
 
-		var cls = (t >= 75) ? 'badge-danger' : (t >= 60) ? 'badge-warning' : 'badge-success';
+		var cls = this.tempBadgeCls(t);
+		var tip = (opts && opts.title) ? opts.title : (label + ': ' + t.toFixed(1) + '°C（<60°C 绿 / 60-74°C 橙 / ≥75°C 红）');
 
 		return E('span', {
 			'class': 'badge ' + cls + tileCls,
 			'style': style,
-			'title': label + ': ' + t.toFixed(1) + '°C'
+			'title': tip
 		}, [
+			E('span', { 'class': 'badge-dot' }),
 			E('strong', {}, [ label + ':' ]),
 			' ' + t.toFixed(1) + '°C'
 		]);
 	},
 
+	tempGrid: function(cpuTemp, radios) {
+		var self = this;
+		var items = [ this.tempBadge('CPU', cpuTemp) ];
+		(Array.isArray(radios) ? radios : []).forEach(function(r) {
+			if (!r || !r.id) return;
+			items.push(self.tempBadge(r.id, r.temp));
+		});
+		return E('div', { 'class': 'nss-temp-badges' }, items);
+	},
+
 	moduleChip: function(name, state, customLabel, customTitle, opts) {
-		var cls, label;
+		var cls, statusTxt;
 		if (state === 2) {
 			cls = 'badge-success';
-			label = customLabel || '运行中';
+			statusTxt = customLabel || '运行中';
 		} else if (state === 1) {
 			cls = 'badge-info';
-			label = customLabel || '就绪待命';
+			statusTxt = customLabel || '就绪待命';
 		} else {
 			cls = 'badge-neutral';
-			label = customLabel || '未安装';
+			statusTxt = customLabel || '未启用';
 		}
 		var tileCls = (opts && opts.tile) ? (' ' + opts.tile) : '';
 		var style = (opts && opts.style) ? opts.style : '';
+		var tip = customTitle ? (name + ' · ' + statusTxt + '：' + customTitle) : (name + '：' + statusTxt + '（绿=运行 蓝=待命 灰=未启用）');
 
 		return E('span', {
 			'class': 'badge ' + cls + tileCls,
 			'style': style,
-			'title': customTitle || (name + ': ' + label)
+			'title': tip
 		}, [
-			(state === 2) ? E('span', { 'class': 'badge-dot' }) : '',
+			E('span', { 'class': 'badge-dot' }),
 			E('strong', {}, [ name + ':' ]),
-			' ' + label
+			' ' + statusTxt
+		]);
+	},
+
+	kmodGrid: function(d, mods) {
+		mods = mods || {};
+		var conflict = (d && d.conflict_detected === 1);
+		var wifiChip = (d && d.wifi_offload === 1)
+			? this.moduleChip('Wi-Fi', 2, '硬件直通', 'ath11k wifili 无线直通已就绪')
+			: this.moduleChip('Wi-Fi', 0, '主机路径', '无线数据流运行于主机 Host 路径');
+
+		var sqmVal = (d && d.sqm != null) ? d.sqm : -1;
+		var sqmChip;
+		if (sqmVal === 2) {
+			sqmChip = this.moduleChip('SQM', 2, '硬件队列', 'NSS 硬件队列整形运行中');
+		} else if (sqmVal === 1) {
+			sqmChip = this.moduleChip('SQM', 1, '主机队列', '仅主机软件队列整形运行中');
+		} else {
+			sqmChip = this.moduleChip('SQM', 0, sqmVal === 0 ? '未启用' : '未安装', '未启用 SQM 队列');
+		}
+
+		var cCls = conflict ? 'badge-danger' : 'badge-success';
+		var cTip = conflict
+			? 'network.globals.flow_offloading=1：内核软件流表会截断 ECM，需禁用以恢复全量硬件卸载'
+			: 'network.globals.flow_offloading=0：软件分流冲突已屏蔽，ECM/NSS 加速链正常';
+
+		return E('div', { 'class': 'nss-kmod-grid' }, [
+			this.moduleChip('Bridge', mods.bridge, null, 'qca_nss_bridge_mgr 网桥硬件转发'),
+			this.moduleChip('VLAN', mods.vlan, null, 'qca_nss_vlan_mgr VLAN 硬件处理'),
+			this.moduleChip('PPPoE', mods.pppoe, null, 'qca_nss_pppoe PPPoE 硬件封装/解封装'),
+			this.moduleChip('EIP-197', mods.crypto, null, 'qca_nss_crypto 硬件加解密引擎'),
+			wifiChip,
+			this.moduleChip('Qdisc', mods.qdisc, null, 'qca_nss_qdisc 硬件队列调度'),
+			sqmChip,
+			E('span', { 'class': 'badge ' + cCls, 'title': cTip }, [
+				E('span', { 'class': 'badge-dot' }),
+				E('strong', {}, [ '流表防冲突:' ]),
+				' ' + (conflict ? '冲突' : '正常')
+			])
+		]);
+	},
+
+	kvGrid: function(items, cols) {
+		return E('div', { 'class': 'nss-kv-grid' + (cols === 3 ? ' cols-3' : '') }, items.map(function(it) {
+			return E('div', { 'class': 'nss-kv-cell', 'title': it.hint || '' }, [
+				E('span', { 'class': 'nss-kv-k' }, [ it.k ]),
+				E('span', {
+					'id': it.id || null,
+					'class': 'nss-kv-v',
+					'style': it.color ? ('color:' + it.color + ';') : null
+				}, [ it.v ])
+			]);
+		}));
+	},
+
+	gpuTrack: function(pct, opts) {
+		opts = opts || {};
+		var vn = Math.max(0, Math.min(100, parseFloat(pct) || 0));
+		var r = vn / 100;
+		var cls = opts.cls || this.loadFillCls(pct, opts.okDefault);
+		var lbl = (opts.label === false) ? null : ((opts.label != null) ? opts.label : (Math.round(vn) + '%'));
+		var children = [
+			E('div', {
+				'id': opts.id || null,
+				'class': 'nss-gpu-fill' + (cls ? ' ' + cls : ''),
+				'style': 'transform:scaleX(' + r.toFixed(3) + ')'
+			})
+		];
+		if (lbl !== null) {
+			children.push(E('span', { 'class': 'nss-gpu-label' }, [ lbl ]));
+		}
+		return E('div', {
+			'class': 'nss-gpu-track' + (opts.wide !== false ? ' is-wide' : ''),
+			'title': opts.title || null
+		}, children);
+	},
+
+	portLinkBadge: function(netdev, isUp, speedVal, ifnum, dropCnt) {
+		var speedNum = parseInt(speedVal, 10) || 0;
+		var label = 'Down';
+		var fullRate = '';
+		if (isUp) {
+			if (speedNum >= 1000) {
+				var g = speedNum / 1000;
+				label = (g % 1 === 0 ? g.toFixed(0) : g.toFixed(1)) + 'G';
+				fullRate = speedNum + ' Mb/s';
+			} else if (speedNum > 0) {
+				label = speedNum + 'M';
+				fullRate = speedNum + ' Mb/s';
+			} else {
+				label = 'UP';
+				fullRate = '已连接';
+			}
+		}
+		var cls = !isUp ? 'badge-neutral' : (speedNum > 0 && speedNum < 1000) ? 'badge-warning' : 'badge-success';
+		var tip = (netdev || 'eth') + (ifnum != null ? (' (if_num ' + ifnum + ')') : '') + '：' +
+			(isUp ? ('物理链路已连接 · 协商速率 ' + fullRate + (dropCnt ? (' · 丢包 ' + dropCnt) : '')) : '物理链路未连接 (No Carrier)');
+		return E('span', { 'class': 'badge ' + cls, 'title': tip }, [
+			isUp ? E('span', { 'class': 'badge-dot' }) : '',
+			label
 		]);
 	},
 
@@ -190,24 +330,36 @@ return baseclass.extend({
 		var u = Math.max(0, parseFloat(opts.usr) || 0);
 		var s = Math.max(0, parseFloat(opts.sys) || 0);
 		var si = Math.max(0, parseFloat(opts.sirq) || 0);
-		var height = opts.height || 14;
-		var extraStyle = opts.style ? ('; ' + opts.style) : '';
-		var labelText = opts.compact
-			? ('u:' + u.toFixed(0) + '% s:' + s.toFixed(0) + '% i:' + si.toFixed(0) + '%')
-			: ('usr: ' + u.toFixed(0) + '% • sys: ' + s.toFixed(0) + '% • sirq: ' + si.toFixed(0) + '%');
+		var rU = Math.min(1, u / 100);
+		var rUS = Math.min(1, (u + s) / 100);
+		var rAll = Math.min(1, (u + s + si) / 100);
+		var wide = opts.wide !== false;
+		var tip = 'Host CPU 总负载 ' + total.toFixed(1) + '% | 蓝色=用户态(' + u.toFixed(1) + '%) · 黄色=内核态(' + s.toFixed(1) + '%) · 红色=软中断(' + si.toFixed(1) + '%)';
 
 		return E('div', {
-			'class': 'nss-bar nss-stacked',
-			'style': 'height:' + height + 'px; min-width:80px; position:relative; overflow:hidden; margin:0; display:flex; border-radius:999px !important; border:none !important;' + extraStyle,
-			'title': 'CPU: ' + total.toFixed(1) + '% (usr: ' + u.toFixed(1) + '% • sys: ' + s.toFixed(1) + '% • sirq: ' + si.toFixed(1) + '%)'
+			'class': 'nss-gpu-track is-stacked' + (wide ? ' is-wide' : ''),
+			'style': opts.style || null,
+			'title': tip
 		}, [
-			E('div', { 'style': 'width:' + u.toFixed(1) + '%; height:100%; border-radius:0 !important; background:var(--primary-color-medium, #1976d2); transition:width 0.3s ease;' }),
-			E('div', { 'style': 'width:' + s.toFixed(1) + '%; height:100%; border-radius:0 !important; background:var(--warn-color-high, #efbd0b); transition:width 0.3s ease;' }),
-			E('div', { 'style': 'width:' + si.toFixed(1) + '%; height:100%; border-radius:0 !important; background:var(--error-color-high, #f62b12); transition:width 0.3s ease;' }),
-			E('span', {
-				'style': 'position:absolute; inset:0; display:flex; align-items:center; justify-content:center; padding-top:1px; font-size:9px; font-weight:700; white-space:nowrap; text-shadow:0 0 2px rgba(0,0,0,0.95);'
-			}, [ labelText ])
+			E('div', { 'class': 'nss-gpu-layer nss-cpu-sirq', 'style': 'transform:scaleX(' + rAll.toFixed(3) + ')' }),
+			E('div', { 'class': 'nss-gpu-layer nss-cpu-sys',  'style': 'transform:scaleX(' + rUS.toFixed(3) + ')' }),
+			E('div', { 'class': 'nss-gpu-layer nss-cpu-usr',  'style': 'transform:scaleX(' + rU.toFixed(3) + ')' }),
+			(opts.label === false) ? null : E('span', { 'class': 'nss-gpu-label' }, [ Math.round(total) + '%' ])
 		]);
+	},
+
+	cpuLegend: function(cpu) {
+		var u = Math.max(0, parseFloat(cpu.usr) || 0);
+		var s = Math.max(0, parseFloat(cpu.sys) || 0);
+		var si = Math.max(0, parseFloat(cpu.sirq) || 0);
+		return [
+			E('span', { 'class': 'nss-cpu-dot is-first', 'style': 'background:var(--primary-color-high, #1976d2);' }),
+			'u:' + u.toFixed(1),
+			E('span', { 'class': 'nss-cpu-dot', 'style': 'background:var(--warn-color-high, #efbd0b);' }),
+			's:' + s.toFixed(1),
+			E('span', { 'class': 'nss-cpu-dot', 'style': 'background:var(--error-color-high, #f62b12);' }),
+			'si:' + si.toFixed(1)
+		];
 	},
 
 	buildSpec: function(d, p) {

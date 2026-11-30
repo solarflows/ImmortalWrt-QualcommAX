@@ -1,0 +1,301 @@
+From: Husky <hyiy666@gmail.com>
+Subject: [PATCH] qca-nss-ecm: lockless stop checks, RCU sync and minor fixes
+
+1. In frontends/cmn/ecm_ipv4.c, frontends/cmn/ecm_ipv6.c,
+   ecm_conntrack_notifier.c, frontends/ecm_front_end_ipv4.c, and
+   frontends/ecm_front_end_ipv6.c:
+   - Drop redundant spin_lock_bh(&ecm_ipv{4,6}_lock) wrappers around
+     ecm_front_end_ipv{4,6}_stopped checks in hot paths and use
+     READ_ONCE()/WRITE_ONCE() for clean KCSAN compliance.
+2. In frontends/cmn/ecm_ported_ipv4.c and frontends/cmn/ecm_ported_ipv6.c:
+   - Replace transient kzalloc(GFP_ATOMIC) + kfree() for
+     struct ecm_cmn_unidir_update_info with a stack-allocated struct.
+3. In ecm_classifier_mark.c:
+   - Add synchronize_rcu() in ecm_classifier_mark_unregister_callbacks().
+4. In ecm_interface.c:
+   - Pass false instead of NULL as the 3rd argument to ipv6_dev_find()
+     in ecm_interface_mac_addr_get_ipv6_no_route(), and guard dev_hold()
+     inside if (local_dev).
+5. In ecm_db/ecm_db_connection.c:
+   - Use GFP_KERNEL instead of GFP_ATOMIC in process-context sysctl
+     write handlers.
+
+Signed-off-by: Husky <hyiy666@gmail.com>
+---
+diff --git a/ecm_classifier_mark.c b/ecm_classifier_mark.c
+index 016216e..67af43a 100644
+--- a/ecm_classifier_mark.c
++++ b/ecm_classifier_mark.c
+@@ -788,7 +788,7 @@ void ecm_classifier_mark_unregister_callbacks(ecm_classifier_mark_type_t type)
+ 	rcu_assign_pointer(mark_get_cb[type], NULL);
+ 	rcu_assign_pointer(sync_to_ipv4_cb[type], NULL);
+ 	rcu_assign_pointer(sync_to_ipv6_cb[type], NULL);
+-
++	synchronize_rcu();
+ }
+ EXPORT_SYMBOL(ecm_classifier_mark_unregister_callbacks);
+ 
+diff --git a/ecm_conntrack_notifier.c b/ecm_conntrack_notifier.c
+index 347747c..a6036a3 100644
+--- a/ecm_conntrack_notifier.c
++++ b/ecm_conntrack_notifier.c
+@@ -197,7 +197,7 @@ int ecm_conntrack_ipv6_event(unsigned long events, struct nf_conn *ct)
+ 	/*
+ 	 * If operations have stopped then do not process event
+ 	 */
+-	if (unlikely(ecm_front_end_ipv6_stopped)) {
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped))) {
+ 		DEBUG_WARN("Ignoring event - stopped\n");
+ 		return NOTIFY_DONE;
+ 	}
+@@ -324,7 +324,7 @@ int ecm_conntrack_ipv4_event(unsigned long events, struct nf_conn *ct)
+ 	/*
+ 	 * If operations have stopped then do not process event
+ 	 */
+-	if (unlikely(ecm_front_end_ipv4_stopped)) {
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped))) {
+ 		DEBUG_WARN("Ignoring event - stopped\n");
+ 		return NOTIFY_DONE;
+ 	}
+diff --git a/ecm_db/ecm_db_connection.c b/ecm_db/ecm_db_connection.c
+index af2ad2f..78922e1 100644
+--- a/ecm_db/ecm_db_connection.c
++++ b/ecm_db/ecm_db_connection.c
+@@ -5384,7 +5384,7 @@ static int ecm_db_connection_defunct_by_5tuple_mask_handler(ECM_CTL_TABLE_CONST
+ 	}
+ 
+ 	count = *lenp;
+-	buf = kzalloc(count + 1, GFP_ATOMIC);
++	buf = kzalloc(count + 1, GFP_KERNEL);
+ 	if (!buf) {
+ 		DEBUG_WARN("Unable to allocate memory for Parsing buffer\n");
+ 		return -ENOMEM;
+@@ -5617,7 +5617,7 @@ static int ecm_db_connection_defunct_by_5tuple_handler(ECM_CTL_TABLE_CONST struc
+ 	}
+ 
+ 	count = *lenp;
+-	buf = kzalloc(count + 1, GFP_ATOMIC);
++	buf = kzalloc(count + 1, GFP_KERNEL);
+ 	if (!buf) {
+ 		DEBUG_WARN("Unable to allocate memory for Parsing buffer\n");
+ 		return -ENOMEM;
+diff --git a/ecm_interface.c b/ecm_interface.c
+index b55b059..c76e9ab 100644
+--- a/ecm_interface.c
++++ b/ecm_interface.c
+@@ -1501,9 +1501,9 @@ static bool ecm_interface_mac_addr_get_ipv6_no_route(struct net_device *dev, ip_
+ 	 * Get the MAC address that corresponds to IP address given.
+ 	 */
+ 	ECM_IP_ADDR_TO_NIN6_ADDR(daddr, addr);
+-	local_dev = ipv6_dev_find(&init_net, &daddr, NULL);
+-	dev_hold(local_dev);
++	local_dev = ipv6_dev_find(&init_net, &daddr, false);
+ 	if (local_dev) {
++		dev_hold(local_dev);
+ 		DEBUG_TRACE("%pi6 is a local address\n", &daddr);
+ 		memcpy(mac_addr, dev->dev_addr, ETH_ALEN);
+ 		dev_put(local_dev);
+diff --git a/frontends/cmn/ecm_ipv4.c b/frontends/cmn/ecm_ipv4.c
+index ad45b8d..ab8eeb9 100644
+--- a/frontends/cmn/ecm_ipv4.c
++++ b/frontends/cmn/ecm_ipv4.c
+@@ -1762,14 +1762,11 @@ static unsigned int ecm_ipv4_post_routing_hook(void *priv,
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	if (unlikely(ecm_front_end_ipv4_stopped) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v4_inc(ECM_STATS_V4_EXCEPTION_CMN, ECM_STATS_V4_EXCEPTION_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv4_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -1976,14 +1973,11 @@ static unsigned int ecm_ipv4_bridge_post_routing_hook(void *priv,
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	if (unlikely(ecm_front_end_ipv4_stopped) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v4_inc(ECM_STATS_V4_EXCEPTION_CMN, ECM_STATS_V4_EXCEPTION_BRIDGE_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv4_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -2270,13 +2264,10 @@ unsigned int ecm_ipv4_ovs_dp_process(struct sk_buff *skb, struct net_device *out
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv4_lock);
+-	if (unlikely(ecm_front_end_ipv4_stopped) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv4_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv4_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv4_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		return 1;
+ 	}
+-	spin_unlock_bh(&ecm_ipv4_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast.
+diff --git a/frontends/cmn/ecm_ipv6.c b/frontends/cmn/ecm_ipv6.c
+index 5a387ab..1eaf524 100644
+--- a/frontends/cmn/ecm_ipv6.c
++++ b/frontends/cmn/ecm_ipv6.c
+@@ -1853,14 +1853,11 @@ static unsigned int ecm_ipv6_post_routing_hook(void *priv,
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv6_lock);
+-	if (unlikely(ecm_front_end_ipv6_stopped) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv6_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v6_inc(ECM_STATS_V6_EXCEPTION_CMN, ECM_STATS_V6_EXCEPTION_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv6_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -2080,14 +2077,11 @@ static unsigned int ecm_ipv6_bridge_post_routing_hook(void *priv,
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv6_lock);
+-	if (unlikely(ecm_front_end_ipv6_stopped) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv6_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		ecm_stats_v6_inc(ECM_STATS_V6_EXCEPTION_CMN, ECM_STATS_V6_EXCEPTION_BRIDGE_FRONT_END_STOPPED);
+ 		return NF_ACCEPT;
+ 	}
+-	spin_unlock_bh(&ecm_ipv6_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast or multicast
+@@ -2364,13 +2358,10 @@ unsigned int ecm_ipv6_ovs_dp_process(struct sk_buff *skb, struct net_device *out
+ 	/*
+ 	 * If operations have stopped then do not process packets
+ 	 */
+-	spin_lock_bh(&ecm_ipv6_lock);
+-	if (unlikely(ecm_front_end_ipv6_stopped) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+-		spin_unlock_bh(&ecm_ipv6_lock);
++	if (unlikely(READ_ONCE(ecm_front_end_ipv6_stopped)) || unlikely(atomic_read(&ecm_front_end_ipv6_stopped_temp))) {
+ 		DEBUG_TRACE("Front end stopped\n");
+ 		return 1;
+ 	}
+-	spin_unlock_bh(&ecm_ipv6_lock);
+ 
+ 	/*
+ 	 * Don't process broadcast.
+diff --git a/frontends/cmn/ecm_ported_ipv4.c b/frontends/cmn/ecm_ported_ipv4.c
+index eccbb68..1f36eb3 100644
+--- a/frontends/cmn/ecm_ported_ipv4.c
++++ b/frontends/cmn/ecm_ported_ipv4.c
+@@ -1401,16 +1401,11 @@ done:
+ 		DEBUG_TRACE("%px: accel\n", ci);
+ 		feci = ecm_db_connection_front_end_get_and_ref(ci);
+ 		if (feci->accel_mode == ECM_FRONT_END_ACCELERATION_MODE_ACCEL && ci->unidir_accel_en && feci->update_rule) {
+-			struct ecm_cmn_unidir_update_info *update_info;
+-			update_info = kzalloc(sizeof(struct ecm_cmn_unidir_update_info), GFP_ATOMIC);
+-			if (update_info) {
+-				update_info->sender = sender;
+-				update_info->pr = &prevalent_pr;
+-				feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_UNI_DI_QOS, (void *) update_info);
+-				kfree(update_info);
+-			} else {
+-				DEBUG_WARN("%px: Failed to allocate memory for update_info %d\n", feci, ci->serial);
+-			}
++			struct ecm_cmn_unidir_update_info update_info = {
++				.sender = sender,
++				.pr = &prevalent_pr,
++			};
++			feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_UNI_DI_QOS, (void *)&update_info);
+ 		} else {
+ 			feci->accelerate(feci, &prevalent_pr, is_l2_encap, ct, skb, sender);
+ 		}
+diff --git a/frontends/cmn/ecm_ported_ipv6.c b/frontends/cmn/ecm_ported_ipv6.c
+index 876afeb..1f7a708 100644
+--- a/frontends/cmn/ecm_ported_ipv6.c
++++ b/frontends/cmn/ecm_ported_ipv6.c
+@@ -1421,16 +1421,11 @@ done:
+ 		feci = ecm_db_connection_front_end_get_and_ref(ci);
+ 
+ 		if (feci->accel_mode == ECM_FRONT_END_ACCELERATION_MODE_ACCEL && ci->unidir_accel_en && feci->update_rule) {
+-			struct ecm_cmn_unidir_update_info *update_info;
+-			update_info = kzalloc(sizeof(struct ecm_cmn_unidir_update_info), GFP_ATOMIC);
+-			if (update_info) {
+-				update_info->sender = sender;
+-				update_info->pr = &prevalent_pr;
+-				feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_UNI_DI_QOS, (void *) update_info);
+-				kfree(update_info);
+-			} else {
+-				DEBUG_WARN("%px: Failed to allocate memory for update_info %d\n", feci, ci->serial);
+-			}
++			struct ecm_cmn_unidir_update_info update_info = {
++				.sender = sender,
++				.pr = &prevalent_pr,
++			};
++			feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_UNI_DI_QOS, (void *)&update_info);
+ 		} else {
+ 			feci->accelerate(feci, &prevalent_pr, is_l2_encap, ct, skb, sender);
+ 		}
+diff --git a/frontends/ecm_front_end_ipv4.c b/frontends/ecm_front_end_ipv4.c
+index d355a20..7be27b1 100644
+--- a/frontends/ecm_front_end_ipv4.c
++++ b/frontends/ecm_front_end_ipv4.c
+@@ -125,7 +125,7 @@ static int ecm_front_end_ipv4_stop_handler(ECM_CTL_TABLE_CONST struct ctl_table
+ 	/*
+ 	 * Write the value with user input
+ 	 */
+-	current_val = ecm_front_end_ipv4_stopped;
++	current_val = READ_ONCE(ecm_front_end_ipv4_stopped);
+ 	ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
+ 	if (ret || (!write)) {
+ 		/*
+@@ -134,9 +134,9 @@ static int ecm_front_end_ipv4_stop_handler(ECM_CTL_TABLE_CONST struct ctl_table
+ 		return ret;
+ 	}
+ 
+-	if ((ecm_front_end_ipv4_stopped != 0) && (ecm_front_end_ipv4_stopped != 1)) {
++	if ((READ_ONCE(ecm_front_end_ipv4_stopped) != 0) && (READ_ONCE(ecm_front_end_ipv4_stopped) != 1)) {
+ 		DEBUG_ERROR("Invalid input, Valid input 0/1\n");
+-		ecm_front_end_ipv4_stopped = current_val;
++		WRITE_ONCE(ecm_front_end_ipv4_stopped, current_val);
+ 		return -EINVAL;
+ 	}
+ 
+diff --git a/frontends/ecm_front_end_ipv6.c b/frontends/ecm_front_end_ipv6.c
+index d1b86d6..04e6b5b 100644
+--- a/frontends/ecm_front_end_ipv6.c
++++ b/frontends/ecm_front_end_ipv6.c
+@@ -127,7 +127,7 @@ static int ecm_front_end_ipv6_stop_handler(ECM_CTL_TABLE_CONST struct ctl_table
+ 	/*
+ 	 * Write the value with user input
+ 	 */
+-	current_val = ecm_front_end_ipv6_stopped;
++	current_val = READ_ONCE(ecm_front_end_ipv6_stopped);
+ 	ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
+ 	if (ret || (!write)) {
+ 		/*
+@@ -136,9 +136,9 @@ static int ecm_front_end_ipv6_stop_handler(ECM_CTL_TABLE_CONST struct ctl_table
+ 		return ret;
+ 	}
+ 
+-	if ((ecm_front_end_ipv6_stopped != 0) && (ecm_front_end_ipv6_stopped != 1)) {
++	if ((READ_ONCE(ecm_front_end_ipv6_stopped) != 0) && (READ_ONCE(ecm_front_end_ipv6_stopped) != 1)) {
+ 		DEBUG_ERROR("Invalid input, valid input 0/1\n");
+-		ecm_front_end_ipv6_stopped = current_val;
++		WRITE_ONCE(ecm_front_end_ipv6_stopped, current_val);
+ 		return -EINVAL;
+ 	}
+ 

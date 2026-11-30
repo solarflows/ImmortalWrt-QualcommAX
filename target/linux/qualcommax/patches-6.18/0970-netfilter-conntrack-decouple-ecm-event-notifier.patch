@@ -1,23 +1,47 @@
+From: Husky <hyiy666@gmail.com>
+Subject: [PATCH] netfilter: conntrack: decouple ECM event notifier with dedicated RCU slot
+
+Provide a dedicated RCU callback slot (net->ct.nf_conntrack_ecm_cb) and
+registration API for QCA NSS ECM so it can coexist with ctnetlink without
+overwriting net->ct.nf_conntrack_event_cb.
+
+Also inspect nf_conntrack_ecm_cb in nf_conntrack_event_cache() and in
+nf_ct_ecache_ext_add() (sysctl_events == 2 autodetect) so cached events
+such as IPCT_MARK and newly confirmed connections still populate and
+deliver ecache events when ctnetlink has no active listener.
+
+Signed-off-by: Husky <hyiy666@gmail.com>
+---
 diff --git a/include/net/netfilter/nf_conntrack_ecache.h b/include/net/netfilter/nf_conntrack_ecache.h
-index 8dcf7c3..394330b 100644
+index 8dcf7c3..04d1f44 100644
 --- a/include/net/netfilter/nf_conntrack_ecache.h
 +++ b/include/net/netfilter/nf_conntrack_ecache.h
 @@ -71,6 +71,9 @@ struct nf_ct_event_notifier {
-
+ 
  void nf_conntrack_register_notifier(struct net *net,
  				   const struct nf_ct_event_notifier *nb);
 +void nf_conntrack_register_ecm_notifier(struct net *net,
 +					const struct nf_ct_event_notifier *nb);
 +void nf_conntrack_unregister_ecm_notifier(struct net *net);
  void nf_conntrack_unregister_notifier(struct net *net);
-
+ 
  void nf_ct_deliver_cached_events(struct nf_conn *ct);
+@@ -105,7 +108,8 @@ nf_conntrack_event_cache(enum ip_conntrack_events event, struct nf_conn *ct)
+ 	struct net *net = nf_ct_net(ct);
+ 	struct nf_conntrack_ecache *e;
+ 
+-	if (!rcu_access_pointer(net->ct.nf_conntrack_event_cb))
++	if (!rcu_access_pointer(net->ct.nf_conntrack_event_cb) &&
++	    !rcu_access_pointer(net->ct.nf_conntrack_ecm_cb))
+ 		return;
+ 
+ 	e = nf_ct_ecache_find(ct);
 diff --git a/include/net/netns/conntrack.h b/include/net/netns/conntrack.h
 index ab74b5e..bbd799b 100644
 --- a/include/net/netns/conntrack.h
 +++ b/include/net/netns/conntrack.h
 @@ -92,6 +92,9 @@ struct netns_ct {
-
+ 
  	struct ip_conntrack_stat __percpu *stat;
  	struct nf_ct_event_notifier __rcu *nf_conntrack_event_cb;
 +#ifdef CONFIG_NF_CONNTRACK_EVENTS
@@ -27,12 +51,12 @@ index ab74b5e..bbd799b 100644
  #if defined(CONFIG_NF_CONNTRACK_LABELS)
  	atomic_t		labels_used;
 diff --git a/net/netfilter/nf_conntrack_ecache.c b/net/netfilter/nf_conntrack_ecache.c
-index a330b0c..efc6b07 100644
+index a330b0c..7dd9f52 100644
 --- a/net/netfilter/nf_conntrack_ecache.c
 +++ b/net/netfilter/nf_conntrack_ecache.c
 @@ -140,12 +140,14 @@ static int __nf_conntrack_eventmask_report(struct nf_conntrack_ecache *e,
  	rcu_read_lock();
-
+ 
  	notify = rcu_dereference(net->ct.nf_conntrack_event_cb);
 -	if (!notify) {
 -		rcu_read_unlock();
@@ -49,7 +73,7 @@ index a330b0c..efc6b07 100644
 +	if (notify)
 +		notify->ct_event(events | missed, item);
  	rcu_read_unlock();
-
+ 
  	if (likely(ret >= 0 && missed == 0))
 @@ -278,6 +280,7 @@ void nf_conntrack_register_notifier(struct net *net,
  	mutex_lock(&nf_ct_ecache_mutex);
@@ -59,14 +83,19 @@ index a330b0c..efc6b07 100644
  	rcu_assign_pointer(net->ct.nf_conntrack_event_cb, new);
  	mutex_unlock(&nf_ct_ecache_mutex);
  }
-@@ -292,6 +295,24 @@ void nf_conntrack_unregister_notifier(struct net *net)
+@@ -292,6 +295,29 @@ void nf_conntrack_unregister_notifier(struct net *net)
  }
  EXPORT_SYMBOL_GPL(nf_conntrack_unregister_notifier);
-
+ 
 +void nf_conntrack_register_ecm_notifier(struct net *net,
 +					const struct nf_ct_event_notifier *new)
 +{
++	struct nf_ct_event_notifier *notify;
++
 +	mutex_lock(&nf_ct_ecache_mutex);
++	notify = rcu_dereference_protected(net->ct.nf_conntrack_ecm_cb,
++					   lockdep_is_held(&nf_ct_ecache_mutex));
++	WARN_ON_ONCE(notify);
 +	rcu_assign_pointer(net->ct.nf_conntrack_ecm_cb, new);
 +	mutex_unlock(&nf_ct_ecache_mutex);
 +}
@@ -84,3 +113,13 @@ index a330b0c..efc6b07 100644
  void nf_conntrack_ecache_work(struct net *net, enum nf_ct_ecache_state state)
  {
  	struct nf_conntrack_net *cnet = nf_ct_pernet(net);
+@@ -332,7 +358,8 @@ bool nf_ct_ecache_ext_add(struct nf_conn *ct, u16 ctmask, u16 expmask, gfp_t gfp
+ 			break;
+ 		return true;
+ 	case 2: /* autodetect: no event listener, don't allocate extension. */
+-		if (!READ_ONCE(nf_ctnetlink_has_listener))
++		if (!READ_ONCE(nf_ctnetlink_has_listener) &&
++		    !rcu_access_pointer(net->ct.nf_conntrack_ecm_cb))
+ 			return true;
+ 		fallthrough;
+ 	case 1:

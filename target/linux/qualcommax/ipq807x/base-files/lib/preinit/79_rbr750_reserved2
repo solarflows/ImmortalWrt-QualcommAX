@@ -1,0 +1,58 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+find_ubi_by_mtd() {
+	local target_mtd="$1"
+	local u
+	for u in /sys/class/ubi/ubi[0-9]*; do
+		case "${u##*/}" in
+			*_*) continue ;;
+		esac
+		[ -r "$u/mtd_num" ] || continue
+		if [ "$(cat "$u/mtd_num" 2>/dev/null)" = "$target_mtd" ]; then
+			echo "${u##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+has_rootfs_data_vol() {
+	local ubidev="$1"
+	local v
+	for v in /sys/class/ubi/${ubidev}_*; do
+		[ -r "$v/name" ] || continue
+		if [ "$(cat "$v/name" 2>/dev/null)" = "rootfs_data" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+preinit_rbr750_reserved2() {
+	[ "$(board_name)" = "netgear,rbr750" ] || return 0
+
+	local mtdnum
+	mtdnum="$(find_mtd_index "reserved2")"
+	[ -n "$mtdnum" ] || return 0
+
+	local ubidev need_format=0
+	ubidev="$(find_ubi_by_mtd "$mtdnum")"
+
+	if [ -z "$ubidev" ]; then
+		need_format=1
+	elif ! has_rootfs_data_vol "$ubidev"; then
+		local vol_cnt=0
+		[ -r "/sys/class/ubi/$ubidev/volumes_count" ] && vol_cnt="$(cat "/sys/class/ubi/$ubidev/volumes_count" 2>/dev/null)"
+		[ "${vol_cnt:-0}" -gt 0 ] && need_format=1
+	fi
+
+	[ "$need_format" = "1" ] || return 0
+
+	echo "rbr750: formatting reserved2 (mtd$mtdnum) for rootfs_data"
+	[ -n "$ubidev" ] && ubidetach -m "$mtdnum" 2>/dev/null
+	ubiformat "/dev/mtd$mtdnum" -y && ubiattach -m "$mtdnum"
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main preinit_rbr750_reserved2

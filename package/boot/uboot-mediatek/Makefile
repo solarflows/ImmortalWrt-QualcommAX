@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_VERSION:=2026.07
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_HASH:=78e8bfc382fe388f9b55aa1daf8c563522a037779b5d4c349d1415e381f1243e
 PKG_BUILD_DEPENDS:=!(TARGET_ramips||TARGET_mediatek_mt7623):arm-trusted-firmware-tools/host
 PKG_PARALLEL_VARIANTS:=1
@@ -705,6 +705,18 @@ define U-Boot/mt7981_openwrt_one-nor
   BL2_DDRTYPE:=ddr4
   FIP_COMPRESS:=1
   DEPENDS:=+trusted-firmware-a-mt7981-nor-ddr4
+endef
+
+define U-Boot/mt7981_oray_pgy-x1pro
+  NAME:=Oray PGY-X1Pro
+  BUILD_SUBTARGET:=filogic
+  BUILD_DEVICES:=oray_pgy-x1pro
+  UBOOT_CONFIG:=mt7981_oray_pgy-x1pro
+  UBOOT_IMAGE:=u-boot.fip
+  BL2_BOOTDEV:=spim-nand
+  BL2_SOC:=mt7981
+  BL2_DDRTYPE:=ddr3-1866
+  DEPENDS:=+trusted-firmware-a-mt7981-spim-nand-ddr3-1866
 endef
 
 define U-Boot/mt7981_rfb-spim-nand
@@ -1585,6 +1597,7 @@ UBOOT_TARGETS := \
 	mt7981_nokia_ea0326gmp \
 	mt7981_openwrt_one-snand \
 	mt7981_openwrt_one-nor \
+	mt7981_oray_pgy-x1pro \
 	mt7981_rfb-spim-nand \
 	mt7981_rfb-emmc \
 	mt7981_rfb-nor \

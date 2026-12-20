@@ -19,6 +19,9 @@ define Build/boot-common
 	sed \
 		-e 's#@ROOT@#PARTUUID=$(IMG_PART_SIGNATURE)-02#g' \
 		cmdline.txt > $@-cmdline.txt
+	cp distroconfig.txt $@-distroconfig.txt
+	$(if $(filter y,$(CONFIG_PACKAGE_kmod-drm-vc4)), \
+		printf '[all]\ndtoverlay=vc4-kms-v3d\n' >> $@-distroconfig.txt)
 
 	rm -f $@.boot
 	mkfs.fat -n boot -C $@.boot $(FAT32_BLOCKS)
@@ -26,12 +29,13 @@ define Build/boot-common
 	$(if $(CONFIG_PACKAGE_bcm27xx-gpu-fw),mcopy -i $@.boot $(KDIR)/LICENCE.broadcom ::,)
 	mcopy -i $@.boot $@-cmdline.txt ::cmdline.txt
 	mcopy -i $@.boot config.txt ::
-	mcopy -i $@.boot distroconfig.txt ::
+	mcopy -i $@.boot $@-distroconfig.txt ::distroconfig.txt
 	mcopy -i $@.boot $@-partuuid.txt ::partuuid.txt
 	mcopy -i $@.boot $(IMAGE_KERNEL) ::$(KERNEL_IMG)
 	$(foreach dts,$(shell echo $(DEVICE_DTS)),mcopy -i $@.boot $(DTS_DIR)/$(dts).dtb ::;)
 	mmd -i $@.boot ::/overlays
 	mcopy -i $@.boot $(DTS_DIR)/overlays/*.dtbo ::/overlays/
+	mcopy -i $@.boot $(DTS_DIR)/overlays/overlay_map.dtb ::/overlays/
 	mcopy -i $@.boot $(DTS_DIR)/overlays/README ::/overlays/
 endef
 
@@ -76,8 +80,8 @@ define Device/Default
   KERNEL := kernel-bin
   KERNEL_IMG := kernel.img
   IMAGES := factory.img.gz sysupgrade.img.gz
-  IMAGE/sysupgrade.img.gz := boot-common | boot-2708 | sdcard-img | gzip | append-metadata
-  IMAGE/factory.img.gz := boot-common | boot-2708 | sdcard-img | gzip
+  IMAGE/sysupgrade.img.gz := boot-common | boot-2708 | sdcard-img | libdeflate-gzip | append-metadata
+  IMAGE/factory.img.gz := boot-common | boot-2708 | sdcard-img | libdeflate-gzip
 endef
 
 define Device/rpi
@@ -140,8 +144,8 @@ define Device/rpi-2
 	$(WIFI_43430_FW) \
 	$(WIFI_43455_FW) \
 	$(BRCM_WIFI_DRIVER)
-  IMAGE/sysupgrade.img.gz := boot-common | boot-2708 | boot-2711 | sdcard-img | gzip | append-metadata
-  IMAGE/factory.img.gz := boot-common | boot-2708 | boot-2711 | sdcard-img | gzip
+  IMAGE/sysupgrade.img.gz := boot-common | boot-2708 | boot-2711 | sdcard-img | libdeflate-gzip | append-metadata
+  IMAGE/factory.img.gz := boot-common | boot-2708 | boot-2711 | sdcard-img | libdeflate-gzip
 endef
 ifeq ($(SUBTARGET),bcm2709)
   TARGET_DEVICES += rpi-2
@@ -200,8 +204,8 @@ define Device/rpi-4
 	$(WIFI_43455_FW) \
 	$(BRCM_WIFI_DRIVER) \
 	$(LAN_DRIVERS)
-  IMAGE/sysupgrade.img.gz := boot-common | boot-2711 | sdcard-img | gzip | append-metadata
-  IMAGE/factory.img.gz := boot-common | boot-2711 | sdcard-img | gzip
+  IMAGE/sysupgrade.img.gz := boot-common | boot-2711 | sdcard-img | libdeflate-gzip | append-metadata
+  IMAGE/factory.img.gz := boot-common | boot-2711 | sdcard-img | libdeflate-gzip
 endef
 ifeq ($(SUBTARGET),bcm2711)
   TARGET_DEVICES += rpi-4
@@ -228,8 +232,8 @@ define Device/rpi-5
 	$(BRCM_WIFI_DRIVER) \
 	$(LAN_DRIVERS) \
 	kmod-hwmon-pwmfan kmod-thermal
-  IMAGE/sysupgrade.img.gz := boot-common | sdcard-img | gzip | append-metadata
-  IMAGE/factory.img.gz := boot-common | sdcard-img | gzip
+  IMAGE/sysupgrade.img.gz := boot-common | sdcard-img | libdeflate-gzip | append-metadata
+  IMAGE/factory.img.gz := boot-common | sdcard-img | libdeflate-gzip
 endef
 ifeq ($(SUBTARGET),bcm2712)
   TARGET_DEVICES += rpi-5

@@ -2,6 +2,16 @@
 
 include ./common.mk
 
+define Device/d-link_dgs-1250-52xmp
+  SOC := rtl9311
+  DEVICE_VENDOR := D-Link
+  DEVICE_MODEL := DGS-1250-52XMP
+  IMAGE_SIZE := 24576k
+  DEVICE_PACKAGES := kmod-eeprom-at24 kmod-pse-realtek-mcu-uart
+  $(Device/kernel-lzma)
+endef
+TARGET_DEVICES += d-link_dgs-1250-52xmp
+
 define Device/hasivo_f5800w-12s-plus
   SOC := rtl9313
   DEVICE_VENDOR := Hasivo
@@ -68,6 +78,16 @@ define Device/mokerlink_10gt080m
   $(Device/kernel-lzma)
 endef
 TARGET_DEVICES += mokerlink_10gt080m
+
+define Device/piolink_tifront-cs2310gx
+  SOC := rtl9311
+  DEVICE_VENDOR := PIOLINK
+  DEVICE_MODEL := TiFRONT CS2310GX
+  IMAGE_SIZE := 29696k
+  DEVICE_PACKAGES := kmod-hwmon-adt7475
+  $(Device/kernel-lzma)
+endef
+TARGET_DEVICES += piolink_tifront-cs2310gx
 
 define Device/plasmacloud-common
   SOC := rtl9312
